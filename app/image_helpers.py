@@ -499,7 +499,6 @@ async def _image_chat_intercept(
             if not out:
                 raise UpstreamError(502, "risposta senza immagini")
         except UpstreamError as err_:
-            gw_state.router.note_end(cur)
             last_err = err_
             # errore di DEPLOYMENT (quota, endpoint, provider assente...): si
             # segna e si prova il successivo, che e' esattamente la catena
@@ -507,6 +506,8 @@ async def _image_chat_intercept(
             gw_state.router.mark_failed(cur, seconds=err_.retry_after, status=abs(err_.status) if err_.status else None)
             metrics.inc("nx_images_total", (d_use["group"], "chat_adapt_error"))
             continue
+        finally:
+            gw_state.router.note_end(cur)
         imgs = await _localize_images(request, images_dual(out.get("data") or []))
         out["data"] = imgs
         msg = out["choices"][0]["message"]
@@ -715,7 +716,6 @@ async def _images_chat_loop(
             )
             return JSONResponse(out)
         except UpstreamError as err:
-            gw_state.router.note_end(cur)
             last_err = err
             detail = err.detail or ""
             status = err.status if err.status is not None else 0

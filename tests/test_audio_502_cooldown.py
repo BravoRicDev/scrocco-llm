@@ -110,3 +110,69 @@ def test_un_4xx_di_merito_non_brucia_il_deployment(make_client, monkeypatch):
 
 async def _raise_400(dep, *a, **kw):
     raise UpstreamError(-400, '{"error":{"message":"payload schema"}}')
+
+
+class _FakeFwdPrimoKo:
+    """Il PRIMO deployment chiamato fallisce per trasporto, i successivi no."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    async def transcribe(self, dep, data_fields, file_bytes, filename, content_type, path="transcriptions", **kw):
+        self.calls.append(dep["unique"])
+        if len(self.calls) == 1:
+            raise UpstreamError(None, "upstream connection error: gaierror -2 Name or service not known")
+        return {"text": "ciao"}
+
+    async def call_speech(self, dep, payload, **kw):
+        self.calls.append(dep["unique"])
+        if len(self.calls) == 1:
+            raise UpstreamError(None, "upstream connection error: gaierror -2 Name or service not known")
+        return b"RIFF0000", "audio/wav"
+
+
+def _primo_in_testa(monkeypatch, cap):
+    """Il pick fair-share sceglie a caso fra chiavi a pari carico, e la
+    rotazione sulla catena di capacita' riprende DOPO il fallito senza wrap:
+    si fissa il pick sulla TESTA della catena (e si azzera la stickiness di
+    modello lasciata dai test precedenti), cosi' il test non dipende dal
+    sorteggio."""
+    import app.router as router_mod
+
+    chain = list(gw_state.config.chains_cap["test"][cap])
+
+    def _testa(seq):
+        return min(seq, key=lambda d: chain.index(d["unique"]) if d.get("unique") in chain else len(chain))
+
+    monkeypatch.setattr(router_mod.random, "choice", _testa)
+    monkeypatch.setattr(router_mod.random, "choices", lambda seq, **kw: [_testa(seq)])
+    monkeypatch.setattr(gw_state.router, "_gen_last_model", {})
+
+
+def _assert_ruotato(r, fake):
+    assert r.status_code == 200, r.text
+    assert len(fake.calls) == 2 and fake.calls[0] != fake.calls[1], fake.calls
+    assert gw_state.router.is_cooled_down(fake.calls[0]) is True
+    # ogni note_start ha il suo note_end (successo E fallimento)
+    assert [gw_state.router.stats_for(u).inflight for u in fake.calls] == [0, 0]
+
+
+def test_master_key_stt_ruota_al_secondo_deployment(make_client, monkeypatch):
+    """Regressione: con la master key `auth.profile` e' None e la rotazione
+    restava spenta (502 al client col secondo deployment mai provato)."""
+    c = make_client(_ROW_MORTO, _ROW_MORTO_2)
+    fake = _FakeFwdPrimoKo()
+    _primo_in_testa(monkeypatch, "stt")
+    r = _post(c, monkeypatch, fake)
+    _assert_ruotato(r, fake)
+    assert r.json()["nx_deployment"] == fake.calls[1]
+
+
+def test_master_key_tts_ruota_al_secondo_deployment(make_client, monkeypatch):
+    c = make_client(_ROW_MORTO.replace(",stt\n", ",tts\n"), _ROW_MORTO_2.replace(",stt\n", ",tts\n"))
+    fake = _FakeFwdPrimoKo()
+    _primo_in_testa(monkeypatch, "tts")
+    monkeypatch.setattr(gw_state, "forwarder", fake)
+    r = c.post("/v1/audio/speech", headers=MK, json={"model": "scrocco-llm-test", "input": "ciao"})
+    _assert_ruotato(r, fake)
+    assert r.headers["x-nx-deployment"] == fake.calls[1]

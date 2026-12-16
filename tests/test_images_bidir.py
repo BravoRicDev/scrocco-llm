@@ -517,3 +517,139 @@ def test_edits_mask_parsing_da_multipart(monkeypatch, tmp_path):
         assert fwd.image_payloads[0]["mask"].startswith("data:image/png;base64,")
     finally:
         _teardown(m, orig)
+
+
+# ------------------------------------------- inflight: un note_end per note_start
+_ROWS_DUE = (_row("gpt-image-2.5", "openai", "images", "image_gen,image_edit")
+             + _row("gemini-3.1-flash-image", "antigravity", "chat",
+                    "image_gen,image_edit"))
+_CHAT_IMG_BODY = {"model": "scrocco-llm-test", "modalities": ["image"],
+                  "messages": [{"role": "user", "content": "a red cube"}]}
+
+
+def _inflight_client(monkeypatch, tmp_path, rows, native, chat):
+    """Client + inflight portato a 1 su ogni deployment image_gen.
+
+    `note_end` satura a 0: partendo da 0 un doppio decremento resterebbe
+    invisibile. Con una richiesta "concorrente" gia' in volo (inflight=1) il
+    conto deve tornare ESATTAMENTE a 1, cioe' 0 netto per la nostra richiesta:
+    un decremento mancato da' 2, uno doppio da' 0."""
+    c, m, orig = _make_client(monkeypatch, tmp_path, _CSV_HEADER + rows)
+    fwd = _FakeForwarder(native, chat)
+    monkeypatch.setattr(gw_state, "forwarder", fwd)
+    uniques = list(gw_state.config.chains_cap["test"]["image_gen"])
+    for u in uniques:
+        gw_state.router.stats_for(u).inflight = 1
+    return c, m, orig, fwd, uniques
+
+
+def _inflight_netto(uniques):
+    return [gw_state.router.stats_for(u).inflight - 1 for u in uniques]
+
+
+def _inflight_teardown(m, orig, uniques):
+    for u in uniques:
+        gw_state.router.stats_for(u).inflight = 0
+    _teardown(m, orig)
+
+
+def test_inflight_chat_adapt_successo(monkeypatch, tmp_path):
+    """`_image_chat_intercept`: sul successo mancava il note_end (leak +1)."""
+    c, m, orig, fwd, uniques = _inflight_client(
+        monkeypatch, tmp_path,
+        _row("gpt-image-2.5", "openai", "images", "image_gen,image_edit"),
+        _NATIVE_OK, _CHAT_IMG_OK)
+    try:
+        r = c.post("/v1/chat/completions", headers=MK, json=_CHAT_IMG_BODY)
+        assert r.status_code == 200, r.text
+        assert fwd.images_calls == ["openai"]
+        assert len(uniques) == 1 and _inflight_netto(uniques) == [0]
+    finally:
+        _inflight_teardown(m, orig, uniques)
+
+
+def test_inflight_chat_adapt_errore_poi_successo(monkeypatch, tmp_path):
+    """`_image_chat_intercept`: primo deployment UpstreamError, secondo ok."""
+    c, m, orig, fwd, uniques = _inflight_client(
+        monkeypatch, tmp_path, _ROWS_DUE,
+        lambda d, p: (400, "unknown provider for model gpt-image-2.5"),
+        _CHAT_IMG_OK)
+    try:
+        r = c.post("/v1/chat/completions", headers=MK, json=_CHAT_IMG_BODY)
+        assert r.status_code == 200, r.text
+        assert fwd.images_calls == ["openai"]
+        assert fwd.chat_calls == ["antigravity"]
+        assert len(uniques) == 2 and _inflight_netto(uniques) == [0, 0]
+    finally:
+        _inflight_teardown(m, orig, uniques)
+
+
+def test_inflight_chat_adapt_tutti_in_errore(monkeypatch, tmp_path):
+    """`_image_chat_intercept`: UpstreamError su tutta la catena."""
+    c, m, orig, fwd, uniques = _inflight_client(
+        monkeypatch, tmp_path, _ROWS_DUE,
+        lambda d, p: (400, "unknown provider for model gpt-image-2.5"),
+        lambda d, p: (400, "unknown provider for model gemini"))
+    try:
+        c.post("/v1/chat/completions", headers=MK, json=_CHAT_IMG_BODY)
+        assert fwd.images_calls == ["openai"]
+        assert fwd.chat_calls == ["antigravity"]
+        assert len(uniques) == 2 and _inflight_netto(uniques) == [0, 0]
+    finally:
+        _inflight_teardown(m, orig, uniques)
+
+
+_EDIT_BODY = {"model": "scrocco-llm-test", "prompt": "nel tramonto",
+              "image": _PNG_URI}
+_ROWS_DUE_CHAT = (_row("gemini-3.1-flash-image", "antigravity", "chat",
+                       "image_gen,image_edit")
+                  + _row("google/gemini-3.1-flash-image", "openrouter", "chat",
+                         "image_gen,image_edit"))
+
+
+def test_inflight_images_chat_loop_successo(monkeypatch, tmp_path):
+    """`_images_chat_loop`: successo -> un solo note_end (dal finally)."""
+    c, m, orig, fwd, uniques = _inflight_client(
+        monkeypatch, tmp_path,
+        _row("gemini-3.1-flash-image", "antigravity", "chat",
+             "image_gen,image_edit"),
+        lambda d, p: (400, _GEMINI_ERR), _CHAT_IMG_OK)
+    try:
+        r = c.post("/v1/images/edits", headers=MK, json=_EDIT_BODY)
+        assert r.status_code == 200, r.text
+        assert fwd.chat_calls == ["antigravity"]
+        assert len(uniques) == 1 and _inflight_netto(uniques) == [0]
+    finally:
+        _inflight_teardown(m, orig, uniques)
+
+
+def test_inflight_images_chat_loop_errore_poi_successo(monkeypatch, tmp_path):
+    """`_images_chat_loop`: sull'UpstreamError il note_end era doppio
+    (except + finally) e rubava lo slot di un'altra richiesta in volo."""
+    c, m, orig, fwd, uniques = _inflight_client(
+        monkeypatch, tmp_path, _ROWS_DUE_CHAT,
+        lambda d, p: (400, _GEMINI_ERR),
+        lambda d, p: (_CHAT_IMG_OK(d, p) if d.get("provider") == "openrouter"
+                      else (401, "A valid API key is required.")))
+    try:
+        r = c.post("/v1/images/edits", headers=MK, json=_EDIT_BODY)
+        assert r.status_code == 200, r.text
+        assert fwd.chat_calls == ["antigravity", "openrouter"]
+        assert len(uniques) == 2 and _inflight_netto(uniques) == [0, 0]
+    finally:
+        _inflight_teardown(m, orig, uniques)
+
+
+def test_inflight_images_chat_loop_tutti_in_errore(monkeypatch, tmp_path):
+    """`_images_chat_loop`: UpstreamError su tutta la catena (uscita `break`)."""
+    c, m, orig, fwd, uniques = _inflight_client(
+        monkeypatch, tmp_path, _ROWS_DUE_CHAT,
+        lambda d, p: (400, _GEMINI_ERR),
+        lambda d, p: (401, "A valid API key is required."))
+    try:
+        r = c.post("/v1/images/edits", headers=MK, json=_EDIT_BODY)
+        assert r.status_code == 401, r.text
+        assert fwd.chat_calls == ["antigravity", "openrouter"]
+        assert len(uniques) == 2 and _inflight_netto(uniques) == [0, 0]
+    finally:
+        _inflight_teardown(m, orig, uniques)

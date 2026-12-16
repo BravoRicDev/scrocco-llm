@@ -207,9 +207,8 @@ async def _stt_bridge_transcribe(
         except UpstreamError as err:
             last_err = err
             detail = str(err.detail or "")
-            gw_state.router.note_end(cur)
             st = abs(err.status) if err.status else 0
-            if -err.status in (400, 403) and media_reject_signature(detail):
+            if -(err.status or 0) in (400, 403) and media_reject_signature(detail):
                 try:
                     _strike_hook(False, need)(dep["model"], detail)
                 except Exception:  # noqa: BLE001
@@ -221,6 +220,8 @@ async def _stt_bridge_transcribe(
             metrics.inc("nx_stt_total", (dep["group"], "retry"))
             # NON si esce: si prosegue col candidato successivo. Solo a lista
             # esaurita si dichiara il fallimento (ritorno "").
+        finally:
+            gw_state.router.note_end(cur)
     if last_err is not None:
         log.info(
             "[stt-bridge] esauriti %d/%d deployment stt: %s", len(tried), len(cands), (last_err.detail or "")[:100]

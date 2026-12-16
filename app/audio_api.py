@@ -139,7 +139,11 @@ async def audio_speech(request: Request):
     need = frozenset({"tts"}) if gw_state.router.policy.routing_active() else frozenset()
     scope = "group" if gw_state.router.is_explicit(model) else "chain"
     _set_opencode_gate(request)
-    dep, profile, err = _audio_route(auth.profile, model, raw_model, _session_id(request, payload), need)
+    # Ruota anche con master key (stessa risoluzione di systemone).
+    _prof = (
+        auth.profile or gw_state.config.profile_of_base(model.split("__")[0]) or gw_state.config.profile_of_base(model)
+    )
+    dep, profile, err = _audio_route(_prof, model, raw_model, _session_id(request, payload), need)
     if err:
         return err
     # Difesa locale: `_audio_route` non ha un tipo di ritorno dichiarato, quindi
@@ -201,7 +205,6 @@ async def audio_speech(request: Request):
             )
             return Response(content=content, media_type=ctype, headers={"x-nx-deployment": cur})
         except UpstreamError as err:
-            gw_state.router.note_end(cur)
             last_err = err
             detail = err.detail or ""
             status = err.status if err.status is not None else 0
@@ -258,6 +261,8 @@ async def audio_speech(request: Request):
             if nxt is None:
                 break
             dep = nxt
+        finally:
+            gw_state.router.note_end(cur)
 
     status = abs(last_err.status) if last_err and last_err.status else 502
     return JSONResponse(
@@ -539,7 +544,11 @@ async def _audio_transcribe(request: Request, path: str):
     scope = "group" if gw_state.router.is_explicit(model) else "chain"
     _set_opencode_gate(request)
     session_id = _session_id(request, {})
-    dep, profile, err = _audio_route(auth.profile, model, raw_model, session_id, need)
+    # Ruota anche con master key (stessa risoluzione di systemone).
+    _prof = (
+        auth.profile or gw_state.config.profile_of_base(model.split("__")[0]) or gw_state.config.profile_of_base(model)
+    )
+    dep, profile, err = _audio_route(_prof, model, raw_model, session_id, need)
     if err:
         return err
     # Vedi la guardia equivalente in `audio_speech`: stesso narrowing locale.
@@ -613,7 +622,6 @@ async def _audio_transcribe(request: Request, path: str):
             # formati text/srt/vtt: passthrough testo + header di disclosure
             return PlainTextResponse(result, headers={"x-nx-deployment": cur})
         except UpstreamError as err:
-            gw_state.router.note_end(cur)
             last_err = err
             detail = err.detail or ""
             status = err.status if err.status is not None else 0
@@ -665,6 +673,8 @@ async def _audio_transcribe(request: Request, path: str):
             if nxt is None:
                 break
             dep = nxt
+        finally:
+            gw_state.router.note_end(cur)
 
     status = abs(last_err.status) if last_err and last_err.status else 502
     return JSONResponse(

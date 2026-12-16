@@ -222,7 +222,6 @@ async def videos_generations(request: Request):
             )
             return JSONResponse(out)
         except UpstreamError as err:
-            gw_state.router.note_end(cur)
             last_err = err
             detail = err.detail or ""
             status = err.status if err.status is not None else 0
@@ -281,6 +280,8 @@ async def videos_generations(request: Request):
             if nxt is None:
                 break
             dep = nxt
+        finally:
+            gw_state.router.note_end(cur)
 
     status = abs(last_err.status) if last_err and last_err.status else 502
     return JSONResponse(

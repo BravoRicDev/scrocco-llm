@@ -43,10 +43,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import logging
 
 from . import audioconvert, offload
 from .capabilities import audio_bytes_estimate
 from . import audiostore
+
+log = logging.getLogger("nx.main")
 
 # Parti che contengono i byte dell'audio, per ogni forma riconosciuta.
 # `_is_audio_part` decide QUALI parti sono audio; qui si estrae il dato.
@@ -162,6 +165,7 @@ async def _transcribe_chunks(chunks: list[bytes], *, transcript_one,
     out: list[str] = [""] * len(chunks)
     for i, r in enumerate(results):
         if isinstance(r, BaseException):
+            log.warning("[stt-chat] chunk %d fallito con eccezione: %r", i, r)
             out[i] = ""              # quel chunk fallito: testo vuoto
             continue
         idx, text = r
@@ -226,7 +230,8 @@ async def resolve_audio_in_payload(payload: dict, *, boundary: int | None,
     keep_from = _keep_from(messages, boundary)
     notice = str(getattr(policy, "stt_chat_unavailable_notice", "") or "")
     target_sec = float(getattr(policy, "stt_chat_target_sec", 180) or 180)
-    search_pct = float(getattr(policy, "stt_chat_search_pct", 0.2) or 0.2)
+    search_pct = getattr(policy, "stt_chat_search_pct", 0.2)
+    search_pct = 0.2 if search_pct is None else float(search_pct)
     max_parallel = int(getattr(policy, "stt_chat_max_parallel", 4) or 4)
     max_bytes = int(getattr(policy, "stt_chat_max_bytes",
                             7 * 1024 * 1024) or 0)

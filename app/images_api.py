@@ -221,7 +221,6 @@ async def images_generations(request: Request):
                 return await _attempt_via_chat(cur, t0)
             except UpstreamError as chat_err:
                 last_err = chat_err
-                gw_state.router.note_end(cur)
                 gw_state.router.mark_failed(
                     cur, seconds=chat_err.retry_after, status=abs(chat_err.status) if chat_err.status else None
                 )
@@ -242,6 +241,8 @@ async def images_generations(request: Request):
                     break
                 dep = nxt
                 continue
+            finally:
+                gw_state.router.note_end(cur)
         try:
             data = await gw_state.forwarder.call_images(
                 dep, payload, profile=profile or "", client_ip=_cip, session=_sess, attribution=_attr
@@ -270,7 +271,6 @@ async def images_generations(request: Request):
             )
             return data
         except UpstreamError as err:
-            gw_state.router.note_end(cur)
             last_err = err
             detail = err.detail or ""
             status = err.status if err.status is not None else 0

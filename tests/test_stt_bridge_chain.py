@@ -199,6 +199,32 @@ def test_ruota_dopo_un_fallimento(monkeypatch, env):
     assert res == f"da {fwd.calls[-1]}", (res, fwd.calls)
 
 
+def test_errore_di_trasporto_ruota_al_successivo(monkeypatch, env):
+    """Regressione: un errore di TRASPORTO arriva come UpstreamError(None).
+    Prima `-err.status` sollevava TypeError e usciva dal ciclo dei candidati:
+    niente cooldown e nessun altro deployment provato."""
+    m = env
+    from app.forwarder import UpstreamError
+
+    class _FwdTrasporto(_Fwd):
+        async def transcribe(self, dep, *a, **kw):
+            if not self.calls:
+                self.calls.append(dep.get("provider") or "?")
+                self.morto = dep["unique"]
+                raise UpstreamError(None, "upstream connection error")
+            return await super().transcribe(dep, *a, **kw)
+
+    fwd = _FwdTrasporto()
+    monkeypatch.setattr(gw_state, "forwarder", fwd)
+    res = _call(m, fwd)
+    assert len(fwd.calls) == 2, f"doveva ruotare: {fwd.calls}"
+    assert res == f"da {fwd.calls[-1]}", (res, fwd.calls)
+    assert gw_state.router.is_cooled_down(fwd.morto) is True
+    # ogni note_start ha il suo note_end (successo E fallimento)
+    for d in gw_state.config.groups["scrocco-llm-test-stt"]:
+        assert gw_state.router.stats_for(d["unique"]).inflight == 0, d["unique"]
+
+
 def test_non_prova_un_deployment_gia_tentato(monkeypatch, env):
     """Nessun deployment viene provato due volte nello stesso chunk."""
     m = env
