@@ -77,7 +77,9 @@ def scrub_payload(result):
         for line in result.splitlines():
             line, n = scrub_text(line)
             total += n
-            if line.strip():
+            if line.strip() or not n:
                 out.append(line)
+        if not total:
+            return result, 0
         return "\n".join(out), total
     return result, 0

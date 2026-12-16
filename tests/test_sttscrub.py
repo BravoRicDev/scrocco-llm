@@ -85,3 +85,40 @@ def test_scrub_payload_formato_srt_vtt():
 def test_scrub_payload_tipo_non_testuale():
     out, n = scrub_payload(123)
     assert n == 0 and out == 123
+
+
+_SRT = ("1\n00:00:00,000 --> 00:00:02,000\n"
+        "Ciao mondo.\n\n"
+        "2\n00:00:02,000 --> 00:00:04,000\n"
+        "Come stai?\n")
+_VTT = ("WEBVTT\n\n"
+        "00:00:00.000 --> 00:00:02.000\n"
+        "Ciao mondo.\n\n"
+        "00:00:02.000 --> 00:00:04.000\n"
+        "Come stai?\n")
+
+
+def test_scrub_payload_srt_vtt_senza_rimozioni_resta_identico():
+    """Regressione: con 0 rimozioni il testo torna INVARIATO (prima le righe
+    vuote fra i cue venivano scartate, rompendo la struttura SRT/VTT)."""
+    for src in (_SRT, _VTT):
+        out, n = scrub_payload(src)
+        assert n == 0
+        assert out == src
+
+
+def test_scrub_payload_srt_vtt_con_rimozioni_preserva_le_righe_vuote():
+    """Con rimozioni sparisce SOLO la riga svuotata dallo scrub: le righe
+    vuote originali (separatori dei cue) restano."""
+    credit = "Sottotitoli e revisione a cura di QTSS"
+    srt, n = scrub_payload(_SRT.replace("Come stai?", credit))
+    assert n == 1
+    assert srt.splitlines() == [
+        "1", "00:00:00,000 --> 00:00:02,000", "Ciao mondo.", "",
+        "2", "00:00:02,000 --> 00:00:04,000"]
+    vtt, n = scrub_payload(_VTT.replace("Come stai?", credit))
+    assert n == 1
+    assert vtt.splitlines() == [
+        "WEBVTT", "",
+        "00:00:00.000 --> 00:00:02.000", "Ciao mondo.", "",
+        "00:00:02.000 --> 00:00:04.000"]
