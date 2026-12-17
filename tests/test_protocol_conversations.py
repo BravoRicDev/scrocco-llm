@@ -130,7 +130,9 @@ def test_request_whitelist_drops_unsupported_fields():
     assert set(out) == {"model", "inputs", "stream", "store", "tools",
                         "completion_args"}
     assert out["stream"] is True
-    assert out["tools"] == [{"type": "function", "function": {"name": "f"}}]
+    # tool senza parameters -> schema oggetto vuoto (Mistral: 422 se manca)
+    assert out["tools"] == [{"type": "function", "function": {
+        "name": "f", "parameters": {"type": "object", "properties": {}}}}]
     assert out["completion_args"] == {
         "temperature": 0.2, "top_p": 0.9,
         "response_format": {"type": "json_object"}, "presence_penalty": 0.5,
@@ -141,8 +143,10 @@ def test_request_whitelist_drops_unsupported_fields():
 @pytest.mark.parametrize("tc,tools,expected", [
     ("auto", True, "auto"), ("none", True, "none"), ("none", False, "none"),
     ("required", True, "required"), ("required", False, None),
-    ({"type": "function", "function": {"name": "f"}}, True, None),
-    (None, True, None)])
+    # funzione forzata -> emulata con "required" (tools ristretti a "f")
+    ({"type": "function", "function": {"name": "f"}}, True, "required"),
+    ({"type": "function", "function": {"name": "g"}}, True, None),
+    ("any", True, "required"), (None, True, None)])
 def test_request_tool_choice(tc, tools, expected):
     body = {"messages": [{"role": "user", "content": "q"}]}
     if tc is not None:
@@ -224,7 +228,7 @@ def test_request_tool_history_to_function_entries():
         {"type": "function.result", "tool_call_id": "call_AbC-123_xyz_long",
          "result": "sole"},
         {"type": "function.result", "tool_call_id": "c2",
-         "result": '[{"type": "text", "text": "12:00"}]'},
+         "result": "12:00"},
         {"type": "function.result", "tool_call_id": "c3", "result": ""},
         {"role": "user", "content": "grazie"}]
     for e in out["inputs"]:
@@ -250,7 +254,8 @@ def test_request_tool_entries_not_merged_and_no_text_turn():
         {"type": "function.call", "tool_call_id": "c1", "name": "f",
          "arguments": "{}"},
         {"type": "function.result", "tool_call_id": "c1", "result": "r"},
-        {"role": "assistant", "content": "fatto\n\ndavvero"}]
+        {"role": "assistant", "content": "fatto\n\ndavvero",
+         "prefix": True}]
 
 
 def test_request_orphan_tool_result_becomes_user_text():

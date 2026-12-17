@@ -4922,7 +4922,8 @@ truncation_hook=None,
                             "error") and not _o.get("candidates")
                             and not _o.get("output"))
                             else proto.chat_obj_to_sse(
-                                proto.translate_response(_style, _o, dep)))
+                                proto.translate_response(_style, _o, dep,
+                                                         req=body)))
                     except Exception:
                         adapted = None
                 if adapted is None:
@@ -4969,7 +4970,8 @@ truncation_hook=None,
         # Cosi' i filtri a valle (loop guard, tool repair, truncation) e il
         # client vedono sempre Chat Completions.
         if _style != proto.CHAT:
-            raw_gen = proto.stream_translator(_style, raw_gen, dep)
+            raw_gen = proto.stream_translator(_style, raw_gen, dep,
+                                              req=body)
 
         # ---- STREAMING LOOP DETECTOR (kill precoce) ----
         # Buffer circolare delle ultime parole di contenuto, check n-gram a
@@ -5126,7 +5128,7 @@ truncation_hook=None,
             _capture_sigs_from_obj(data)
             log.debug("[thought_sig-capture] non-streaming capture, sigs_stored=%d", len(THOUGHT_SIGS))
         if _style != proto.CHAT:
-            data = proto.translate_response(_style, data, dep)
+            data = proto.translate_response(_style, data, dep, req=body)
         return data
 
     async def call_images(self, dep: dict, payload: dict, *,

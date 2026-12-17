@@ -20,6 +20,7 @@ Non copre: audio, video, generazione immagini (che restano endpoint dedicati).
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, AsyncIterator
 
@@ -606,6 +607,138 @@ def gemini_to_chat(obj: dict, dep: dict) -> dict:
 
 
 # ================================================================ CONVERSATIONS
+# Nome funzione accettato da Mistral (400 code 3290 altrimenti): "a-z, A-Z,
+# 0-9, underscores, dashes, and non consecutive dots, max length 256".
+_CONV_NAME_OK = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+_CONV_TC_MARK = "[TOOL_CALLS]"
+
+
+def _conv_name_map(body: dict | None) -> dict[str, str]:
+    """{nome client -> nome inviato} SOLO per i nomi che Mistral rifiuta.
+    Deterministica (stessi tools/history -> stessa mappa): la risposta la
+    ricalcola dalla stessa richiesta e la inverte."""
+    names: list[str] = []
+    for t in ((body or {}).get("tools") or []):
+        fn = t.get("function") if isinstance(t, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            names.append(fn["name"])
+    for m in ((body or {}).get("messages") or []):
+        for tc in ((m.get("tool_calls") or []) if isinstance(m, dict)
+                   else []):
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                names.append(fn["name"])
+    taken = {n for n in names
+             if len(n) <= 256 and _CONV_NAME_OK.fullmatch(n)}
+    out: dict[str, str] = {}
+    for n in names:
+        if n in taken or n in out:
+            continue
+        s = re.sub(r"\.{2,}", ".", re.sub(r"[^A-Za-z0-9_.-]", "_", n))
+        s = s.strip(".")[:250] or "fn"
+        base, k = s, 1
+        while s in taken:
+            k += 1
+            s = "%s_%d" % (base, k)
+        taken.add(s)
+        out[n] = s
+    return out
+
+
+def _forced_tool_name(tc: Any, tools: Any) -> str | None:
+    """Nome della funzione che il client vuole FORZARE (Mistral accetta solo
+    auto/none/required): oggetto OpenAI, {"type":"function","name"},
+    {"name"} o stringa uguale a un tool dichiarato. None se non dichiarata."""
+    name = None
+    if isinstance(tc, dict):
+        fn = tc.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+    elif isinstance(tc, str) and tc not in ("auto", "none", "required",
+                                            "any"):
+        name = tc
+    if not isinstance(name, str) or not name:
+        return None
+    for t in (tools or []):
+        fn = t.get("function") if isinstance(t, dict) else None
+        if (isinstance(fn, dict) and t.get("type") == "function"
+                and fn.get("name") == name):
+            return name
+    return None
+
+
+def _conv_req_ctx(req: dict | None, dep: dict) -> dict:
+    """Contesto della RICHIESTA che serve a tradurre la risposta: nomi da
+    ripristinare, parallel_tool_calls=false, max_tokens (troncamento: Mistral
+    non lo segnala), prefisso di prefill (Mistral lo ripete in testa)."""
+    req = req if isinstance(req, dict) else {}
+    rev = {v: k for k, v in _conv_name_map(req).items()}
+    prefix = ""
+    msgs = [m for m in (req.get("messages") or []) if isinstance(m, dict)]
+    if msgs and msgs[-1].get("role") == "assistant":
+        last = (chat_to_conversations(req, dep).get("inputs") or [{}])[-1]
+        if last.get("prefix"):
+            prefix = last.get("content") or ""
+    try:
+        mx = int(req.get("max_completion_tokens") or req.get("max_tokens")
+                 or 0)
+    except (TypeError, ValueError):
+        mx = 0
+    return {"rev": rev, "single": req.get("parallel_tool_calls") is False,
+            "max_tokens": mx, "prefix": prefix}
+
+
+def _conv_finish(ctx: dict, usage: dict | None, has_tools: bool) -> str:
+    if (ctx.get("max_tokens") and usage
+            and usage.get("completion_tokens", 0) >= ctx["max_tokens"]):
+        return "length"
+    return "tool_calls" if has_tools else "stop"
+
+
+def _mistral_text_calls(text: str):
+    """Tool call NATIVE Mistral rese come TESTO: `[TOOL_CALLS][{"name":..,
+    "arguments":..}, ...]` (tokenizer v3) o `[TOOL_CALLS]nome[ARGS]{..}` /
+    `[TOOL_CALLS]nome[CALL_ID]id[ARGS]{..}` (v11+), anche ripetute.
+    -> (testo prima del marker, [(id|None, nome, arguments)]) o None se il
+    parse non e' completo (il testo resta com'e')."""
+    i = text.find(_CONV_TC_MARK) if isinstance(text, str) else -1
+    if i < 0:
+        return None
+    dec = json.JSONDecoder()
+    rest = text[i + len(_CONV_TC_MARK):]
+    calls: list[tuple] = []
+    while True:
+        rest = rest.lstrip()
+        if not rest:
+            break
+        if rest.startswith(_CONV_TC_MARK):
+            rest = rest[len(_CONV_TC_MARK):]
+            continue
+        if rest[0] in "[{":
+            try:
+                obj, end = dec.raw_decode(rest)
+            except ValueError:
+                return None
+            for it in (obj if isinstance(obj, list) else [obj]):
+                if not (isinstance(it, dict) and isinstance(it.get("name"), str)
+                        and it["name"]):
+                    return None
+                args = it.get("arguments", it.get("parameters", {}))
+                calls.append((it.get("id"), it["name"], args))
+            rest = rest[end:]
+            continue
+        m = re.match(r"([A-Za-z0-9_.\-]+)(?:\[CALL_ID\]([A-Za-z0-9_\-]+))?"
+                     r"\[ARGS\]\s*", rest)
+        if not m:
+            return None
+        try:
+            args, end = dec.raw_decode(rest[m.end():])
+        except ValueError:
+            return None
+        calls.append((m.group(2), m.group(1), args))
+        rest = rest[m.end() + end:]
+    return (text[:i], calls) if calls else None
+
+
 def chat_to_conversations(body: dict, dep: dict) -> dict:
     """OpenAI Chat Completions -> Mistral Conversations (/conversations).
 
@@ -617,7 +750,7 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
     - system/developer -> `instructions` (piu' messaggi uniti con "\\n\\n");
     - user/assistant -> `inputs` con content STRINGA (blocchi testo
       concatenati; immagini/audio scartati: non supportati qui);
-    - `tools` OpenAI (solo type function) inoltrati cosi' come sono;
+    - `tools` OpenAI (solo type function) inoltrati (vedi sotto);
     - assistant.tool_calls -> entry `function.call` (dopo l'eventuale testo
       dello stesso turno; arguments STRINGA JSON); messaggi `tool` -> entry
       `function.result`. Le entry non hanno id/created_at/object (422). Un
@@ -625,14 +758,44 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
       un turno user testuale: Mistral rifiuterebbe il function.result;
     - completion_args: temperature, max_tokens (o max_completion_tokens),
       top_p, stop (stringa -> lista), response_format, tool_choice
-      ("auto"/"none"; "required" solo con tools; oggetti scartati),
+      ("auto"/"none"; "required" solo con tools; vedi sotto),
       presence_penalty, random_seed (da `seed`);
     - messaggi a testo vuoto scartati; ruoli consecutivi uguali fusi (mai con
       le entry function.*).
+
+    NORMALIZZAZIONE DIFENSIVA (vincoli REALI di Mistral, 400/422 altrimenti):
+    - ogni function.call deve avere il suo function.result SUBITO dopo (prima
+      di qualsiasi messaggio): le call rimaste senza risultato ricevono un
+      result sintetico vuoto; un result arrivato dopo un messaggio (o per un
+      id sconosciuto) e' orfano -> turno user testuale (nulla si perde);
+    - tool_call_id vuoto/assente o duplicato -> id sintetico stabile
+      (posizionale), i result abbinati in ordine (FIFO per id);
+    - nomi funzione fuori da [A-Za-z0-9_-] (+ punti singoli, max 256) ->
+      sanitizzazione deterministica e REVERSIBILE (`_conv_name_map`), anche
+      nella history; ripristinati nella risposta;
+    - tool senza `parameters` -> schema oggetto vuoto; tool non-function
+      (web_search & co. sarebbero ESEGUITI lato Mistral) scartati;
+    - tool_choice "any" -> "required"; forzare una funzione (oggetto OpenAI
+      / {"name"} / nome stringa) -> emulato: tools ristretti a quella sola
+      funzione + "required";
+    - ultimo input assistant testuale (prefill) -> `prefix: true` (Mistral
+      lo esige; l'eco del prefisso viene tolto dalla risposta).
     """
     instructions: list[str] = []
     inputs: list[dict] = []
-    call_ids: set[str] = set()
+    nmap = _conv_name_map(body)
+    pending: list[list[str]] = []        # [id client, id inviato] aperte
+    used_ids: set[str] = set()
+    n_calls = 0
+
+    def _close_pending():
+        # Mistral: "Not the same number of function calls and responses"
+        # -> result sintetico vuoto per ogni call rimasta aperta.
+        for _orig, sent in pending:
+            inputs.append({"type": "function.result",
+                           "tool_call_id": sent, "result": ""})
+        pending.clear()
+
     for m in (body.get("messages") or []):
         if not isinstance(m, dict):
             continue
@@ -645,17 +808,26 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
             continue
         if role == "tool":
             tcid = str(m.get("tool_call_id") or "")
-            if tcid in call_ids:
-                if isinstance(content, (dict, list)):
+            hit = next((p for p in pending if p[0] == tcid), None)
+            if hit is None and not tcid and pending:
+                hit = pending[0]
+            if hit is not None:
+                pending.remove(hit)
+                if isinstance(content, list) and all(
+                        isinstance(p, dict) and p.get("type") == "text"
+                        for p in content):
+                    res = _parts_to_text(content)
+                elif isinstance(content, (dict, list)):
                     res = json.dumps(content, ensure_ascii=False)
                 else:
                     res = "" if content is None else str(content)
                 inputs.append({"type": "function.result",
-                               "tool_call_id": tcid, "result": res})
+                               "tool_call_id": hit[1], "result": res})
                 continue
             role = "user"
             text = "[tool result %s]\n%s" % (tcid, text)
         calls = []
+        opened: list[list[str]] = []
         if role == "assistant":
             for tc in (m.get("tool_calls") or []):
                 if not isinstance(tc, dict):
@@ -667,27 +839,55 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
                 elif not isinstance(args, str):
                     args = json.dumps(args, ensure_ascii=False)
                 tcid = str(tc.get("id") or "")
-                if tcid:
-                    call_ids.add(tcid)
-                calls.append({"type": "function.call", "tool_call_id": tcid,
-                              "name": fn.get("name") or "",
+                n_calls += 1
+                sent = tcid
+                if not sent or sent in used_ids:
+                    sent = "gwcall%d" % n_calls
+                    while sent in used_ids:
+                        sent += "x"
+                used_ids.add(sent)
+                name = str(fn.get("name") or "")
+                calls.append({"type": "function.call", "tool_call_id": sent,
+                              "name": nmap.get(name, name),
                               "arguments": args})
+                opened.append([tcid, sent])
         elif role != "user":
             role = "user"
+        if text or calls:
+            _close_pending()
         if text:
             if inputs and inputs[-1].get("role") == role:
                 inputs[-1]["content"] += "\n\n" + text
             else:
                 inputs.append({"role": role, "content": text})
         inputs.extend(calls)
+        pending.extend(opened)
+    _close_pending()
+    if inputs and inputs[-1].get("role") == "assistant":
+        # "Expected last role User or Tool (or Assistant with prefix True)"
+        inputs[-1]["prefix"] = True
     out: dict[str, Any] = {"model": dep.get("model") or body.get("model"),
                            "inputs": inputs}
     if instructions:
         out["instructions"] = "\n\n".join(instructions)
     out["stream"] = bool(body.get("stream"))
     out["store"] = False
-    tools = [t for t in (body.get("tools") or [])
-             if isinstance(t, dict) and t.get("type") == "function"]
+    tools = []
+    for t in (body.get("tools") or []):
+        if not isinstance(t, dict) or t.get("type") != "function":
+            continue
+        fn = t.get("function")
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        fn = dict(fn)
+        fn["name"] = nmap.get(fn["name"], fn["name"])
+        if not isinstance(fn.get("parameters"), dict):
+            fn["parameters"] = {"type": "object", "properties": {}}
+        tools.append({**t, "function": fn})
+    forced = _forced_tool_name(body.get("tool_choice"), body.get("tools"))
+    if forced is not None:
+        sent = nmap.get(forced, forced)
+        tools = [t for t in tools if t["function"]["name"] == sent]
     if tools:
         out["tools"] = tools
     ca: dict[str, Any] = {}
@@ -703,6 +903,8 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
     elif isinstance(stop, list):
         ca["stop"] = stop
     tc = body.get("tool_choice")
+    if tc == "any" or forced is not None:
+        tc = "required"
     if tc in ("auto", "none") or (tc == "required" and tools):
         ca["tool_choice"] = tc
     if body.get("seed") is not None:
@@ -732,11 +934,28 @@ def _conv_content(content: Any) -> tuple[str, str]:
     return "".join(text), "".join(think)
 
 
-def conversations_to_chat(obj: dict, dep: dict) -> dict:
+def _conv_tool_call(ctx: dict, tcid: Any, name: Any, args: Any,
+                    n: int) -> dict:
+    if not isinstance(args, str):
+        args = json.dumps(args if args is not None else {},
+                          ensure_ascii=False)
+    name = str(name or "")
+    return {"id": str(tcid or "") or "%s_%d" % (_new_id("call"), n),
+            "type": "function",
+            "function": {"name": ctx["rev"].get(name, name),
+                         "arguments": args}}
+
+
+def conversations_to_chat(obj: dict, dep: dict,
+                          req: dict | None = None) -> dict:
     """Mistral Conversations (`conversation.response`) -> Chat Completion.
     Outputs vuoti / senza `message.output` -> content None, niente crash.
     Entry `function.call` -> message.tool_calls (ordine degli outputs) e
-    finish_reason "tool_calls"."""
+    finish_reason "tool_calls". Con la richiesta `req`: nomi sanitizzati
+    ripristinati, parallel_tool_calls=false (tiene la prima call), eco del
+    prefill tolto, "length" se completion_tokens >= max_tokens; tool call
+    testuali native `[TOOL_CALLS]...` convertite in tool_calls."""
+    ctx = _conv_req_ctx(req, dep)
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_calls: list[dict] = []
@@ -746,15 +965,9 @@ def conversations_to_chat(obj: dict, dep: dict) -> dict:
             continue
         if o.get("type") == "function.call":
             model = model or o.get("model")
-            args = o.get("arguments")
-            if not isinstance(args, str):
-                args = json.dumps(args if args is not None else {},
-                                  ensure_ascii=False)
-            tool_calls.append({
-                "id": o.get("tool_call_id") or o.get("id") or _new_id("call"),
-                "type": "function",
-                "function": {"name": o.get("name") or "",
-                             "arguments": args}})
+            tool_calls.append(_conv_tool_call(
+                ctx, o.get("tool_call_id") or o.get("id"), o.get("name"),
+                o.get("arguments"), len(tool_calls)))
             continue
         if o.get("type") != "message.output":
             continue
@@ -764,15 +977,25 @@ def conversations_to_chat(obj: dict, dep: dict) -> dict:
             text_parts.append(t)
         if th:
             reasoning_parts.append(th)
-    msg: dict[str, Any] = {"role": "assistant",
-                           "content": "".join(text_parts) or None}
+    text = "".join(text_parts)
+    if ctx["prefix"] and text.startswith(ctx["prefix"]):
+        text = text[len(ctx["prefix"]):]
+    parsed = _mistral_text_calls(text)
+    if parsed:
+        text = parsed[0].rstrip()
+        for tcid, name, args in parsed[1]:
+            tool_calls.append(_conv_tool_call(ctx, tcid, name, args,
+                                              len(tool_calls)))
+    if ctx["single"]:
+        tool_calls = tool_calls[:1]
+    msg: dict[str, Any] = {"role": "assistant", "content": text or None}
     if reasoning_parts:
         msg["reasoning_content"] = "\n\n".join(reasoning_parts)
     if tool_calls:
         msg["tool_calls"] = tool_calls
+    usage = _conv_usage(obj.get("usage"))
     return _chat_obj(None, model or dep.get("model"), _now(), msg,
-                     "tool_calls" if tool_calls else "stop",
-                     _conv_usage(obj.get("usage")))
+                     _conv_finish(ctx, usage, bool(tool_calls)), usage)
 
 
 def _conv_usage(u: Any) -> dict | None:
@@ -811,7 +1034,9 @@ def translate_request(style: str, body: dict, dep: dict) -> dict:
     return body
 
 
-def translate_response(style: str, obj: dict, dep: dict) -> dict:
+def translate_response(style: str, obj: dict, dep: dict,
+                       req: dict | None = None) -> dict:
+    """`req` (body Chat Completions inviato) serve solo a `conversations`."""
     style = normalize_style(style)
     if style == RESPONSES:
         return responses_to_chat(obj, dep)
@@ -820,7 +1045,7 @@ def translate_response(style: str, obj: dict, dep: dict) -> dict:
     if style == GOOGLE:
         return gemini_to_chat(obj, dep)
     if style == CONVERSATIONS:
-        return conversations_to_chat(obj, dep)
+        return conversations_to_chat(obj, dep, req)
     # chat e jev: la risposta nativa `{model, answers, usage}` passa intatta.
     return obj
 
@@ -1282,12 +1507,55 @@ async def _iter_sse_events(source: AsyncIterator[bytes]
 
 
 async def _stream_conversations(source: AsyncIterator[bytes],
-                                dep: dict) -> AsyncIterator[bytes]:
+                                dep: dict, req: dict | None = None
+                                ) -> AsyncIterator[bytes]:
     """SSE Mistral Conversations -> SSE OpenAI. Tipo evento dal campo `type`
     del JSON, altrimenti dalla riga `event:`. Un `conversation.response.error`
     diventa un chunk `{"error":...}` (il peek a valle lo vede come errore e
-    ruota, come per i provider chat che segnalano errori in-band)."""
+    ruota, come per i provider chat che segnalano errori in-band).
+    Eventi sconosciuti (tool.execution.*, agent.handoff.*, ...) ignorati.
+    Con `req` come `conversations_to_chat`: nomi ripristinati, una sola call
+    se parallel_tool_calls=false, eco del prefill tolto, "length" se
+    completion_tokens >= max_tokens, `[TOOL_CALLS]...` testuale trattenuto e
+    convertito in tool_calls a fine stream (se non parsabile: testo)."""
     st = _StreamState(dep)
+    ctx = _conv_req_ctx(req, dep)
+    rev = ctx["rev"]
+    tx = {"pre": ctx["prefix"], "tail": "", "held": None}
+    named: dict[int, bool] = {}
+
+    def _text_out(text: str) -> str:
+        if tx["held"] is not None:
+            tx["held"] += text
+            return ""
+        s, tx["tail"] = tx["tail"] + text, ""
+        pre = tx["pre"]
+        if pre:
+            if len(s) < len(pre) and pre.startswith(s):
+                tx["tail"] = s
+                return ""
+            if s.startswith(pre):
+                s = s[len(pre):]
+            tx["pre"] = ""
+        i = s.find(_CONV_TC_MARK)
+        if i >= 0:
+            tx["held"] = s[i:]
+            return s[:i]
+        for k in range(min(len(_CONV_TC_MARK) - 1, len(s)), 0, -1):
+            if _CONV_TC_MARK.startswith(s[-k:]):
+                tx["tail"] = s[-k:]
+                return s[:-k]
+        return s
+
+    def _start_tool(key: str, tcid: str, name: str) -> bytes | None:
+        if ctx["single"] and st.tool_index >= 0:
+            return None
+        out = st.tool_start(key, tcid or "%s_%d" % (_new_id("call"),
+                                                    st.tool_index + 1),
+                            rev.get(name, name))
+        named[st.tool_index] = bool(name)
+        return out
+
     async for event, ev in _iter_sse_events(source):
         t = ev.get("type") or event
         if t == "message.output.delta":
@@ -1297,22 +1565,38 @@ async def _stream_conversations(source: AsyncIterator[bytes],
                 yield st.start()
             if think:
                 yield st.reasoning(think)
+            text = _text_out(text) if text else ""
             if text:
                 yield st.content(text)
         elif t == "function.call.delta":
             # Tool call a frammenti (nessun evento "done"): index OpenAI
-            # progressivo per tool_call_id (o output_index), id/name solo
-            # sul primo chunk, arguments concatenati dal client.
+            # progressivo per output_index (stabile anche se tool_call_id
+            # manca o cambia fra i delta; poi id entry, poi tool_call_id),
+            # id/name sul primo chunk, arguments concatenati dal client.
             st.model = ev.get("model") or st.model
             tcid = str(ev.get("tool_call_id") or "")
-            oik = "oi:%s" % ev.get("output_index")
-            idx = st.key_to_tool.get(tcid or oik)
+            if ev.get("output_index") is not None:
+                key = "oi:%s" % ev.get("output_index")
+            else:
+                key = "id:%s" % ev["id"] if ev.get("id") else "tc:" + tcid
+            idx = st.key_to_tool.get(key)
             if not st.role_sent:
                 yield st.start()
+            name = str(ev.get("name") or "")
             if idx is None:
-                yield st.tool_start(oik, tcid or ev.get("id")
-                                    or _new_id("call"), ev.get("name") or "")
+                b = _start_tool(key, tcid or str(ev.get("id") or ""), name)
+                if b is None:
+                    continue
+                yield b
                 idx = st.tool_index
+            elif name and not named.get(idx):
+                named[idx] = True
+                yield _sse({"id": st.id, "object": "chat.completion.chunk",
+                            "created": _now(), "model": st.model,
+                            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                                "index": idx, "function": {
+                                    "name": rev.get(name, name)}}]},
+                                "finish_reason": None}]})
             frag = ev.get("arguments")
             if not isinstance(frag, str):
                 frag = "" if frag is None else json.dumps(frag,
@@ -1321,6 +1605,8 @@ async def _stream_conversations(source: AsyncIterator[bytes],
                 yield st.tool_frag_idx(idx, frag)
         elif t == "conversation.response.done":
             st.usage = _conv_usage(ev.get("usage")) or st.usage
+            if _conv_finish(ctx, st.usage, False) == "length":
+                st.finish = "length"
         elif t == "conversation.response.error":
             yield _sse({"error": {
                 "message": str(ev.get("message") or "upstream stream error"),
@@ -1329,6 +1615,22 @@ async def _stream_conversations(source: AsyncIterator[bytes],
             return
     if not st.role_sent:
         yield st.start()
+    rest = "" if tx["pre"] else tx["tail"]   # solo eco del prefill: scartato
+    held, tx["held"] = tx["held"], None
+    parsed = _mistral_text_calls(held) if held is not None else None
+    if held is not None and not parsed:
+        rest += held
+    if rest:
+        yield st.content(rest)
+    for n, (tcid, name, args) in enumerate((parsed or ("", []))[1]):
+        b = _start_tool("txt:%d" % n, str(tcid or ""), str(name))
+        if b is None:
+            break
+        yield b
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        if args:
+            yield st.tool_frag_idx(st.tool_index, args)
     yield st.final()
     uc = st.usage_chunk()
     if uc:
@@ -1337,7 +1639,8 @@ async def _stream_conversations(source: AsyncIterator[bytes],
 
 
 def stream_translator(style: str, source: AsyncIterator[bytes],
-                      dep: dict) -> AsyncIterator[bytes]:
+                      dep: dict, req: dict | None = None
+                      ) -> AsyncIterator[bytes]:
     """Ritorna un async iterator di SSE OpenAI tradotto dallo stile nativo."""
     style = normalize_style(style)
     if style == RESPONSES:
@@ -1347,5 +1650,5 @@ def stream_translator(style: str, source: AsyncIterator[bytes],
     if style == GOOGLE:
         return _stream_google(source, dep)
     if style == CONVERSATIONS:
-        return _stream_conversations(source, dep)
+        return _stream_conversations(source, dep, req)
     return source
