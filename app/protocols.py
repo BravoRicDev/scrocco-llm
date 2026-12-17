@@ -8,6 +8,7 @@ nativi diversi, selezionati dal client OpenCode tramite l'SDK:
   @ai-sdk/openai            -> /responses          (api_style = responses)
   @ai-sdk/anthropic         -> /messages           (api_style = messages)
   @ai-sdk/google            -> /models/{model}:*   (api_style = google)
+  Mistral Conversations     -> /conversations      (api_style = conversations)
 
 Questo modulo traduce richiesta, risposta (JSON) e stream SSE dal formato
 nativo a Chat Completions, cosi' il resto della pipeline (fallback, filtri
@@ -27,8 +28,9 @@ RESPONSES = "responses"
 MESSAGES = "messages"
 GOOGLE = "google"
 JEV = "jev"
+CONVERSATIONS = "conversations"
 
-VALID_STYLES = (CHAT, RESPONSES, MESSAGES, GOOGLE, JEV)
+VALID_STYLES = (CHAT, RESPONSES, MESSAGES, GOOGLE, JEV, CONVERSATIONS)
 
 
 def normalize_style(value: Any) -> str:
@@ -72,6 +74,9 @@ def build_url(dep: dict, *, stream: bool) -> str:
         # `api_base` e' gia' il path completo (es. .../v1/systemone):
         # nessun suffisso, come per gli altri stili non lo aggiungiamo.
         return base
+    if style == CONVERSATIONS:
+        # Mistral: stesso URL per stream e non-stream (decide `stream` nel body).
+        return f"{base}/conversations"
     return f"{base}/chat/completions"
 
 
@@ -87,7 +92,7 @@ def apply_auth(dep: dict, headers: dict[str, str]) -> dict[str, str]:
     elif style == GOOGLE:
         out.pop("Authorization", None)
         out["x-goog-api-key"] = key
-    # chat / responses: Authorization Bearer va gia' bene.
+    # chat / responses / conversations: Authorization Bearer va gia' bene.
     return out
 
 
@@ -600,6 +605,117 @@ def gemini_to_chat(obj: dict, dep: dict) -> dict:
                      or dep.get("model"), _now(), msg, finish, usage)
 
 
+# ================================================================ CONVERSATIONS
+def chat_to_conversations(body: dict, dep: dict) -> dict:
+    """OpenAI Chat Completions -> Mistral Conversations (/conversations).
+
+    WHITELIST: il body contiene SOLO model, inputs, instructions (se c'e'
+    almeno un system/developer) e stream. Mistral rifiuta con 422
+    `extra_forbidden` ogni altro campo (temperature, max_tokens, top_p, stop,
+    stream_options, tools, response_format, ...): non vengono inoltrati e
+    `max_tokens` del client e' ignorato (nessun troncamento lato gateway).
+    - system/developer -> `instructions` (piu' messaggi uniti con "\\n\\n");
+    - user/assistant -> `inputs` con content STRINGA (blocchi testo
+      concatenati; immagini/audio scartati: non supportati qui);
+    - tool calls/results (tools non inoltrati) -> resi come testo, cosi' la
+      history agentica non perde contesto: tool_calls in coda al turno
+      assistant, messaggi `tool` come turno user;
+    - messaggi a testo vuoto scartati; ruoli consecutivi uguali fusi.
+    """
+    instructions: list[str] = []
+    inputs: list[dict] = []
+    for m in (body.get("messages") or []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        text = _parts_to_text(m.get("content"))
+        if role in ("system", "developer"):
+            if text:
+                instructions.append(text)
+            continue
+        if role == "tool":
+            role = "user"
+            text = "[tool result %s]\n%s" % (m.get("tool_call_id") or "",
+                                             text)
+        elif role == "assistant":
+            calls = []
+            for tc in (m.get("tool_calls") or []):
+                fn = (tc or {}).get("function") or {}
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    args = json.dumps(args or {}, ensure_ascii=False)
+                calls.append("[tool call %s] %s(%s)" % (
+                    (tc or {}).get("id") or "", fn.get("name") or "", args))
+            if calls:
+                text = "\n".join(([text] if text else []) + calls)
+        else:
+            role = "user"
+        if not text:
+            continue
+        if inputs and inputs[-1]["role"] == role:
+            inputs[-1]["content"] += "\n\n" + text
+        else:
+            inputs.append({"role": role, "content": text})
+    out: dict[str, Any] = {"model": dep.get("model") or body.get("model"),
+                           "inputs": inputs}
+    if instructions:
+        out["instructions"] = "\n\n".join(instructions)
+    out["stream"] = bool(body.get("stream"))
+    return out
+
+
+def _conv_content(content: Any) -> tuple[str, str]:
+    """Content Mistral (stringa, chunk o lista di chunk) -> (testo, thinking).
+    I chunk `thinking` (modelli magistral) diventano reasoning_content."""
+    if isinstance(content, str):
+        return content, ""
+    if isinstance(content, dict):
+        content = [content]
+    text: list[str] = []
+    think: list[str] = []
+    for c in (content if isinstance(content, list) else []):
+        if not isinstance(c, dict):
+            continue
+        if c.get("type") == "thinking":
+            th = c.get("thinking")
+            think.append(th if isinstance(th, str) else _parts_to_text(th))
+        elif isinstance(c.get("text"), str):
+            text.append(c["text"])
+    return "".join(text), "".join(think)
+
+
+def conversations_to_chat(obj: dict, dep: dict) -> dict:
+    """Mistral Conversations (`conversation.response`) -> Chat Completion.
+    Outputs vuoti / senza `message.output` -> content None, niente crash."""
+    text_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    model = None
+    for o in (obj.get("outputs") or []):
+        if not isinstance(o, dict) or o.get("type") != "message.output":
+            continue
+        model = model or o.get("model")
+        t, th = _conv_content(o.get("content"))
+        if t:
+            text_parts.append(t)
+        if th:
+            reasoning_parts.append(th)
+    msg: dict[str, Any] = {"role": "assistant",
+                           "content": "".join(text_parts) or None}
+    if reasoning_parts:
+        msg["reasoning_content"] = "\n\n".join(reasoning_parts)
+    return _chat_obj(None, model or dep.get("model"), _now(), msg, "stop",
+                     _conv_usage(obj.get("usage")))
+
+
+def _conv_usage(u: Any) -> dict | None:
+    if not isinstance(u, dict) or not u:
+        return None
+    it = int(u.get("prompt_tokens") or 0)
+    ot = int(u.get("completion_tokens") or 0)
+    return {"prompt_tokens": it, "completion_tokens": ot,
+            "total_tokens": int(u.get("total_tokens") or (it + ot))}
+
+
 # ================================================================ dispatcher
 def _chat_obj(cid, model, created, message, finish, usage) -> dict:
     return {
@@ -620,6 +736,8 @@ def translate_request(style: str, body: dict, dep: dict) -> dict:
         return chat_to_messages(body, dep)
     if style == GOOGLE:
         return chat_to_gemini(body, dep)
+    if style == CONVERSATIONS:
+        return chat_to_conversations(body, dep)
     # chat e jev: nessuna traduzione. Jev (SystemOne) riceve il body nativo
     # `{state, questions}` gia' pronto: il passthrough e' intenzionale.
     return body
@@ -633,6 +751,8 @@ def translate_response(style: str, obj: dict, dep: dict) -> dict:
         return messages_to_chat(obj, dep)
     if style == GOOGLE:
         return gemini_to_chat(obj, dep)
+    if style == CONVERSATIONS:
+        return conversations_to_chat(obj, dep)
     # chat e jev: la risposta nativa `{model, answers, usage}` passa intatta.
     return obj
 
@@ -1063,6 +1183,71 @@ async def _stream_google(source: AsyncIterator[bytes],
     yield b"data: [DONE]\n\n"
 
 
+async def _iter_sse_events(source: AsyncIterator[bytes]
+                           ) -> AsyncIterator[tuple[str, dict]]:
+    """Come `_iter_data_json` ma conserva il nome dell'evento SSE (righe
+    `event:`): yield (event, obj). Righe spezzate tra chunk ricomposte."""
+    buf = b""
+    event = ""
+    async for chunk in source:
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                event = ""
+                continue
+            if line.startswith(b"event:"):
+                event = line[6:].strip().decode(errors="replace")
+                continue
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]" or not payload:
+                continue
+            try:
+                obj = json.loads(payload)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                yield event, obj
+
+
+async def _stream_conversations(source: AsyncIterator[bytes],
+                                dep: dict) -> AsyncIterator[bytes]:
+    """SSE Mistral Conversations -> SSE OpenAI. Tipo evento dal campo `type`
+    del JSON, altrimenti dalla riga `event:`. Un `conversation.response.error`
+    diventa un chunk `{"error":...}` (il peek a valle lo vede come errore e
+    ruota, come per i provider chat che segnalano errori in-band)."""
+    st = _StreamState(dep)
+    async for event, ev in _iter_sse_events(source):
+        t = ev.get("type") or event
+        if t == "message.output.delta":
+            st.model = ev.get("model") or st.model
+            text, think = _conv_content(ev.get("content"))
+            if not st.role_sent:
+                yield st.start()
+            if think:
+                yield st.reasoning(think)
+            if text:
+                yield st.content(text)
+        elif t == "conversation.response.done":
+            st.usage = _conv_usage(ev.get("usage")) or st.usage
+        elif t == "conversation.response.error":
+            yield _sse({"error": {
+                "message": str(ev.get("message") or "upstream stream error"),
+                "type": "upstream_error", "code": ev.get("code")}})
+            yield b"data: [DONE]\n\n"
+            return
+    if not st.role_sent:
+        yield st.start()
+    yield st.final()
+    uc = st.usage_chunk()
+    if uc:
+        yield uc
+    yield b"data: [DONE]\n\n"
+
+
 def stream_translator(style: str, source: AsyncIterator[bytes],
                       dep: dict) -> AsyncIterator[bytes]:
     """Ritorna un async iterator di SSE OpenAI tradotto dallo stile nativo."""
@@ -1073,4 +1258,6 @@ def stream_translator(style: str, source: AsyncIterator[bytes],
         return _stream_messages(source, dep)
     if style == GOOGLE:
         return _stream_google(source, dep)
+    if style == CONVERSATIONS:
+        return _stream_conversations(source, dep)
     return source

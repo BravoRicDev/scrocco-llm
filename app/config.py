@@ -108,7 +108,8 @@ CONTENT_STRING_HEADER = "content_string"
 # api_style: protocollo nativo dell'upstream per questo deployment. Default
 # "chat" (OpenAI Chat Completions). Altri valori gestiti da app/protocols.py:
 # "responses" (OpenAI Responses /res/v1), "messages" (Anthropic), "google"
-# (Gemini generateContent). scrocco-llm traduce da/verso Chat Completions.
+# (Gemini generateContent), "conversations" (Mistral /conversations).
+# scrocco-llm traduce da/verso Chat Completions.
 API_STYLE_HEADER = "api_style"
 
 # Colonna `alias`: etichette multiple (separate da virgola) che rendono la riga
