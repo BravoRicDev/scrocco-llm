@@ -19,7 +19,6 @@ Non copre: audio, video, generazione immagini (che restano endpoint dedicati).
 """
 from __future__ import annotations
 
-import contextvars
 import json
 import time
 from typing import Any, AsyncIterator
@@ -42,26 +41,6 @@ def normalize_style(value: Any) -> str:
 
 def style_of(dep: dict) -> str:
     return normalize_style(dep.get("api_style"))
-
-
-# Flag per-richiesta: il payload del client contiene `tools` non vuoto. Lo
-# stile CONVERSATIONS non inoltra i tools (body a whitelist): Mistral
-# risponderebbe in prosa e il turno agentico si chiuderebbe senza tool call.
-# Il deployment va quindi escluso A MONTE dalla selezione (router
-# `_gemini_blocked`), come una capability mancante: niente tentativi ne'
-# cooldown. ContextVar: isolata per-task, una richiesta non "sporca" le altre.
-_req_tools: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "nx_req_tools", default=False)
-
-
-def set_request_tools(flag: bool) -> contextvars.Token:
-    """Segna la richiesta corrente come 'contiene tools'."""
-    return _req_tools.set(bool(flag))
-
-
-def conversations_tools_blocked(dep: dict) -> bool:
-    """True se la richiesta corrente ha tools e il deployment e' conversations."""
-    return _req_tools.get() and style_of(dep) == CONVERSATIONS
 
 
 # --------------------------------------------------------------------------- io
@@ -631,59 +610,105 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
     """OpenAI Chat Completions -> Mistral Conversations (/conversations).
 
     WHITELIST: il body contiene SOLO model, inputs, instructions (se c'e'
-    almeno un system/developer), stream e store (sempre False: Mistral di
-    default salva ogni conversazione lato server). Mistral rifiuta con 422
-    `extra_forbidden` ogni altro campo (temperature, max_tokens, top_p, stop,
-    stream_options, tools, response_format, ...): non vengono inoltrati e
-    `max_tokens` del client e' ignorato (nessun troncamento lato gateway).
+    almeno un system/developer), stream, store (sempre False: Mistral di
+    default salva ogni conversazione lato server), tools e completion_args
+    (solo se non vuoti). Mistral rifiuta con 422 `extra_forbidden` ogni altro
+    campo top-level: stream_options, n, logprobs, ... non vengono inoltrati.
     - system/developer -> `instructions` (piu' messaggi uniti con "\\n\\n");
     - user/assistant -> `inputs` con content STRINGA (blocchi testo
       concatenati; immagini/audio scartati: non supportati qui);
-    - tool calls/results (tools non inoltrati) -> resi come testo, cosi' la
-      history agentica non perde contesto: tool_calls in coda al turno
-      assistant, messaggi `tool` come turno user;
-    - messaggi a testo vuoto scartati; ruoli consecutivi uguali fusi.
+    - `tools` OpenAI (solo type function) inoltrati cosi' come sono;
+    - assistant.tool_calls -> entry `function.call` (dopo l'eventuale testo
+      dello stesso turno; arguments STRINGA JSON); messaggi `tool` -> entry
+      `function.result`. Le entry non hanno id/created_at/object (422). Un
+      `tool` orfano (nessun function.call precedente con lo stesso id) diventa
+      un turno user testuale: Mistral rifiuterebbe il function.result;
+    - completion_args: temperature, max_tokens (o max_completion_tokens),
+      top_p, stop (stringa -> lista), response_format, tool_choice
+      ("auto"/"none"; "required" solo con tools; oggetti scartati),
+      presence_penalty, random_seed (da `seed`);
+    - messaggi a testo vuoto scartati; ruoli consecutivi uguali fusi (mai con
+      le entry function.*).
     """
     instructions: list[str] = []
     inputs: list[dict] = []
+    call_ids: set[str] = set()
     for m in (body.get("messages") or []):
         if not isinstance(m, dict):
             continue
         role = m.get("role")
-        text = _parts_to_text(m.get("content"))
+        content = m.get("content")
+        text = _parts_to_text(content)
         if role in ("system", "developer"):
             if text:
                 instructions.append(text)
             continue
         if role == "tool":
+            tcid = str(m.get("tool_call_id") or "")
+            if tcid in call_ids:
+                if isinstance(content, (dict, list)):
+                    res = json.dumps(content, ensure_ascii=False)
+                else:
+                    res = "" if content is None else str(content)
+                inputs.append({"type": "function.result",
+                               "tool_call_id": tcid, "result": res})
+                continue
             role = "user"
-            text = "[tool result %s]\n%s" % (m.get("tool_call_id") or "",
-                                             text)
-        elif role == "assistant":
-            calls = []
+            text = "[tool result %s]\n%s" % (tcid, text)
+        calls = []
+        if role == "assistant":
             for tc in (m.get("tool_calls") or []):
-                fn = (tc or {}).get("function") or {}
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
                 args = fn.get("arguments")
-                if not isinstance(args, str):
-                    args = json.dumps(args or {}, ensure_ascii=False)
-                calls.append("[tool call %s] %s(%s)" % (
-                    (tc or {}).get("id") or "", fn.get("name") or "", args))
-            if calls:
-                text = "\n".join(([text] if text else []) + calls)
-        else:
+                if args is None:
+                    args = "{}"
+                elif not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                tcid = str(tc.get("id") or "")
+                if tcid:
+                    call_ids.add(tcid)
+                calls.append({"type": "function.call", "tool_call_id": tcid,
+                              "name": fn.get("name") or "",
+                              "arguments": args})
+        elif role != "user":
             role = "user"
-        if not text:
-            continue
-        if inputs and inputs[-1]["role"] == role:
-            inputs[-1]["content"] += "\n\n" + text
-        else:
-            inputs.append({"role": role, "content": text})
+        if text:
+            if inputs and inputs[-1].get("role") == role:
+                inputs[-1]["content"] += "\n\n" + text
+            else:
+                inputs.append({"role": role, "content": text})
+        inputs.extend(calls)
     out: dict[str, Any] = {"model": dep.get("model") or body.get("model"),
                            "inputs": inputs}
     if instructions:
         out["instructions"] = "\n\n".join(instructions)
     out["stream"] = bool(body.get("stream"))
     out["store"] = False
+    tools = [t for t in (body.get("tools") or [])
+             if isinstance(t, dict) and t.get("type") == "function"]
+    if tools:
+        out["tools"] = tools
+    ca: dict[str, Any] = {}
+    for k in ("temperature", "top_p", "response_format", "presence_penalty"):
+        if body.get(k) is not None:
+            ca[k] = body[k]
+    mx = body.get("max_completion_tokens") or body.get("max_tokens")
+    if mx:
+        ca["max_tokens"] = int(mx)
+    stop = body.get("stop")
+    if isinstance(stop, str):
+        ca["stop"] = [stop]
+    elif isinstance(stop, list):
+        ca["stop"] = stop
+    tc = body.get("tool_choice")
+    if tc in ("auto", "none") or (tc == "required" and tools):
+        ca["tool_choice"] = tc
+    if body.get("seed") is not None:
+        ca["random_seed"] = body["seed"]
+    if ca:
+        out["completion_args"] = ca
     return out
 
 
@@ -709,12 +734,29 @@ def _conv_content(content: Any) -> tuple[str, str]:
 
 def conversations_to_chat(obj: dict, dep: dict) -> dict:
     """Mistral Conversations (`conversation.response`) -> Chat Completion.
-    Outputs vuoti / senza `message.output` -> content None, niente crash."""
+    Outputs vuoti / senza `message.output` -> content None, niente crash.
+    Entry `function.call` -> message.tool_calls (ordine degli outputs) e
+    finish_reason "tool_calls"."""
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
+    tool_calls: list[dict] = []
     model = None
     for o in (obj.get("outputs") or []):
-        if not isinstance(o, dict) or o.get("type") != "message.output":
+        if not isinstance(o, dict):
+            continue
+        if o.get("type") == "function.call":
+            model = model or o.get("model")
+            args = o.get("arguments")
+            if not isinstance(args, str):
+                args = json.dumps(args if args is not None else {},
+                                  ensure_ascii=False)
+            tool_calls.append({
+                "id": o.get("tool_call_id") or o.get("id") or _new_id("call"),
+                "type": "function",
+                "function": {"name": o.get("name") or "",
+                             "arguments": args}})
+            continue
+        if o.get("type") != "message.output":
             continue
         model = model or o.get("model")
         t, th = _conv_content(o.get("content"))
@@ -726,7 +768,10 @@ def conversations_to_chat(obj: dict, dep: dict) -> dict:
                            "content": "".join(text_parts) or None}
     if reasoning_parts:
         msg["reasoning_content"] = "\n\n".join(reasoning_parts)
-    return _chat_obj(None, model or dep.get("model"), _now(), msg, "stop",
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return _chat_obj(None, model or dep.get("model"), _now(), msg,
+                     "tool_calls" if tool_calls else "stop",
                      _conv_usage(obj.get("usage")))
 
 
@@ -1254,6 +1299,26 @@ async def _stream_conversations(source: AsyncIterator[bytes],
                 yield st.reasoning(think)
             if text:
                 yield st.content(text)
+        elif t == "function.call.delta":
+            # Tool call a frammenti (nessun evento "done"): index OpenAI
+            # progressivo per tool_call_id (o output_index), id/name solo
+            # sul primo chunk, arguments concatenati dal client.
+            st.model = ev.get("model") or st.model
+            tcid = str(ev.get("tool_call_id") or "")
+            oik = "oi:%s" % ev.get("output_index")
+            idx = st.key_to_tool.get(tcid or oik)
+            if not st.role_sent:
+                yield st.start()
+            if idx is None:
+                yield st.tool_start(oik, tcid or ev.get("id")
+                                    or _new_id("call"), ev.get("name") or "")
+                idx = st.tool_index
+            frag = ev.get("arguments")
+            if not isinstance(frag, str):
+                frag = "" if frag is None else json.dumps(frag,
+                                                          ensure_ascii=False)
+            if frag:
+                yield st.tool_frag_idx(idx, frag)
         elif t == "conversation.response.done":
             st.usage = _conv_usage(ev.get("usage")) or st.usage
         elif t == "conversation.response.error":

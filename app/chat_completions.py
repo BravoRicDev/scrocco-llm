@@ -63,7 +63,7 @@ from .http_responses import unauthorized as _unauthorized
 from .image_helpers import _image_chat_intercept
 from .offload import request_json
 from .policy import refill_out_budget
-from .protocols import set_request_tools, sse_to_chat_obj
+from .protocols import sse_to_chat_obj
 from .qc import annotate_reasoning
 from .router import _prompt_chars, estimate_tokens, inject_identity, set_current_session
 from .runtime_persistence import _forward_coalesced, _nonstream_hold_redirect
@@ -181,9 +181,6 @@ class _ChatCompletion:
         # Solo con la dummy-fill DISATTIVATA lo escludiamo A MONTE dalla selezione
         # (come un cap mancante, senza salti o tentativi finti).
         set_avoid_gemini(has_unsigned_tool_calls(self.messages) and not gw_state.policy.thought_sig_dummy_fill)
-        # api_style 'conversations' non inoltra i tools: con tools nel payload quei
-        # deployment sono esclusi A MONTE dalla selezione (router._gemini_blocked).
-        set_request_tools(bool(self.payload.get("tools")))
         set_dummy_fill(gw_state.policy.thought_sig_dummy_fill, gw_state.policy.thought_sig_dummy_value)
 
         # --- normalizzazione del nome richiesto:

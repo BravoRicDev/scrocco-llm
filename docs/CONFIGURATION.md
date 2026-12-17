@@ -80,7 +80,7 @@ One row per deployment. Columns (header in the `.example`):
 | `order` | integer tier (lower = earlier); zen is demoted at runtime under caution |
 | `enabled` | enable/disable the row |
 | `hold_until_finish` | never deliver a truncated answer from this dep |
-| `api_style` | `chat` / `responses` / `messages` / `google` / `jev` / `conversations` (protocol adapter; `jev` = SystemOne, body/risposta nativi; `conversations` = Mistral `/conversations`, inoltra solo model/inputs/instructions/stream) |
+| `api_style` | `chat` / `responses` / `messages` / `google` / `jev` / `conversations` (protocol adapter; `jev` = SystemOne, body/risposta nativi; `conversations` = Mistral `/conversations`, inoltra solo model/inputs/instructions/stream/store/tools/completion_args; tool call e tool result come entry `function.call`/`function.result`) |
 | `thinking_replay` | replay Gemini thinking signatures |
 
 Bucket derivation (`config._classify`): `data` → `priority`/`free`/`fallback`;
