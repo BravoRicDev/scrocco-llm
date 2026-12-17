@@ -122,6 +122,8 @@ class Ledger:
 
     def _rotate_if_needed(self, incoming_rows: int) -> None:
         try:
+            if not self._evict_before_rotation():
+                return
             if not rotate_segments(self.path, LEDGER_MAX_BYTES, LEDGER_KEEP):
                 return
             log.info("[ledger] rotazione: nuovo segmento (righe in arrivo %d)",
@@ -131,6 +133,35 @@ class Ledger:
             self._aggregate_oldest()
         except Exception:                       # noqa: BLE001 - mai bloccare
             log.error("[ledger] rotate error", exc_info=True)
+
+    def _evict_before_rotation(self) -> bool:
+        """Se la rotazione sta per scattare, il segmento piu' vecchio
+        (`.LEDGER_KEEP`) verrebbe SOVRASCRITTO da `rotate_segments`
+        (os.replace `.1 -> .2`): prima lo si riversa nel summary A PRESCINDERE
+        da LEDGER_SUMMARY_MIN_ROWS. La soglia decide solo QUANDO comprimere in
+        anticipo un segmento ancora dentro la finestra, mai SE perderlo.
+        Ritorna False se il riversamento fallisce (summary non scrivibile,
+        segmento illeggibile): il chiamante NON ruota, il file corrente cresce
+        oltre LEDGER_MAX_BYTES e si ritenta al flush successivo, invece di
+        perdere righe. Chiamata sotto `file_lock(self.path)` come la
+        rotazione."""
+        try:
+            if os.path.getsize(self.path) < LEDGER_MAX_BYTES:
+                return True                     # nessuna rotazione in vista
+        except OSError:
+            return True                         # file assente: niente da ruotare
+        p = f"{self.path}.{max(1, LEDGER_KEEP)}"
+        if not os.path.exists(p):
+            return True
+        if not self._aggregate_segment(p, force=True):
+            log.warning("[ledger] segmento %s non riassunto: rotazione "
+                        "rinviata per non perderlo", os.path.basename(p))
+            return False
+        try:
+            os.remove(p)
+        except OSError:
+            pass                                # lo sovrascrive la rotazione
+        return True
 
     # -------------------------------------------------------- aggregazione --
     def _aggregate_oldest(self) -> None:
@@ -148,17 +179,20 @@ class Ledger:
                         pass
                 return
 
-    def _aggregate_segment(self, seg_path: str) -> bool:
+    def _aggregate_segment(self, seg_path: str, force: bool = False) -> bool:
         """Comprime un segmento ruotato in usage_summary.json: per
         profilo+modello+deployment+gruppo+kind+giorno salva
         {count, token totali, costi, durata media, fb/qc/wd}. Ritorna True se
-        compresso (il chiamante puo' rimuovere il segmento). Best-effort."""
+        compresso (il chiamante puo' rimuovere il segmento). Best-effort.
+        `force=True` (segmento sul punto di essere sovrascritto) ignora la
+        soglia LEDGER_SUMMARY_MIN_ROWS; un segmento senza righe valide conta
+        come compresso (non c'e' nulla da perdere)."""
         try:
             with open(seg_path, encoding="utf-8") as f:
                 nlines = sum(1 for _ in f)
         except OSError:
             return False
-        if nlines < LEDGER_SUMMARY_MIN_ROWS:
+        if not force and nlines < LEDGER_SUMMARY_MIN_ROWS:
             return False
         agg: dict[str, dict] = {}
         tot = 0
@@ -208,7 +242,7 @@ class Ledger:
         except OSError:
             return False
         if not agg:
-            return False
+            return force
         import calendar
         summary = _load_json(self.summary_path, dict)
         for key, a in agg.items():

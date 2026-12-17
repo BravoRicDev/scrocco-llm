@@ -145,3 +145,46 @@ def test_endpoint_insights_with_summary(tmp_path, monkeypatch):
     finally:
         gw_state.authn.master_key = orig_key
         monkeypatch.setattr(gw_state, "LEDGER", orig_ledger)
+
+def _fill(led, batches, per_batch=20):
+    """Scrive batches*per_batch righe via record()+flush(); ritorna il totale."""
+    total = 0
+    for _b in range(batches):
+        for _i in range(per_batch):
+            led.record({"profile": "p", "model": "m", "dep": "d", "grp": "g",
+                        "kind": "chat", "dur_ms": 1,
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 2,
+                                  "total_tokens": 3}})
+            total += 1
+        led.flush()
+    return total
+
+
+def test_rotation_never_drops_segments_below_threshold(tmp_path, monkeypatch):
+    """Segmenti ruotati SOTTO soglia: prima venivano sovrascritti dalla
+    rotazione (.1 -> .2) senza passare dal summary, e le righe sparivano."""
+    monkeypatch.setattr("app.ledger.LEDGER_MAX_BYTES", 2000)
+    monkeypatch.setattr("app.ledger.LEDGER_SUMMARY_MIN_ROWS", 1000)
+    led = Ledger(str(tmp_path))
+    total = _fill(led, batches=10)
+    rows = led.iter_rows()
+    assert sum(int(r.get("count") or 1) for r in rows) == total
+    assert sum(int((r.get("usage") or {}).get("total_tokens") or 0)
+               for r in rows) == total * 3
+    assert sum(int(r.get("dur_ms") or 0) for r in rows) == total
+    # la finestra calda resta quella di prima: corrente + .1 + .2, niente .3
+    assert os.path.exists(led.path + ".2")
+    assert not os.path.exists(led.path + ".3")
+    assert os.path.exists(led.summary_path)
+
+
+def test_rotation_deferred_when_summary_unwritable(tmp_path, monkeypatch):
+    """Se il summary non e' scrivibile il segmento piu' vecchio NON viene
+    sovrascritto: la rotazione e' rinviata e nessuna riga va persa."""
+    monkeypatch.setattr("app.ledger.LEDGER_MAX_BYTES", 2000)
+    monkeypatch.setattr("app.ledger.LEDGER_SUMMARY_MIN_ROWS", 1000)
+    monkeypatch.setattr("app.ledger._save_json", lambda *_a, **_k: False)
+    led = Ledger(str(tmp_path))
+    total = _fill(led, batches=10)
+    assert not os.path.exists(led.summary_path)
+    assert sum(int(r.get("count") or 1) for r in led.iter_rows()) == total
