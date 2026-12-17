@@ -548,14 +548,14 @@ def test_finding_d_body_json_non_oggetto_400(monkeypatch, tmp_path):
     try:
         for raw in (b"null", b"[]", b"42", b'"x"'):
             r = c.post("/v1/audio/speech",
-                       headers={"Content-Type": "application/json"},
+                       headers={"Content-Type": "application/json", **MK},
                        content=raw)
             assert r.status_code == 400, (raw, r.status_code, r.text)
             err = r.json()["error"]
             assert err["type"] == "invalid_request_error", (raw, err)
             assert err["message"] == "il body deve essere un oggetto JSON", (raw, err)
         # Contro-prova: body oggetto valido ma senza `input` -> 400 preesistente
-        r = c.post("/v1/audio/speech",
+        r = c.post("/v1/audio/speech", headers=MK,
                    json={"model": "scrocco-llm-test", "voice": "alloy"})
         assert r.status_code == 400, r.text
         assert r.json()["error"]["message"] == "'input' è obbligatorio", r.text

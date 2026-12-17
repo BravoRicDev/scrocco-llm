@@ -100,9 +100,11 @@ def run_worker(host: str, port: int) -> None:
     # Config prima dell'import dell'app, come fa la CLI uvicorn (logging).
     public = uvicorn.Config("app.main:app", host=host, port=port)
     from .affinity import AffinityProxy, InternalEntry
+    from .earlyauth import EarlyAuthMiddleware
     from .main import app
 
-    public.app = AffinityProxy(app)
+    # chiave verificata prima che AffinityProxy legga il body
+    public.app = EarlyAuthMiddleware(AffinityProxy(app))
     internal = uvicorn.Config(
         InternalEntry(app), uds=cluster.worker_socket(cluster.index()), lifespan="off",
         proxy_headers=False, access_log=False, log_config=None,

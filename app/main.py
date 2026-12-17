@@ -296,6 +296,11 @@ from .liveness import heartbeat_loop  # noqa: E402
 from .liveness import start_stall_watchdog, start_thread_beater  # noqa: E402,F401
 
 app.add_middleware(AdmissionMiddleware, policy_getter=lambda: gw_state.router.policy)
+# Chiave verificata PRIMA di ogni lettura del body (Admission lo bufferizza):
+# fuori da Admission, dentro il trace ID (che il body non lo tocca).
+from .earlyauth import EarlyAuthMiddleware  # noqa: E402
+
+app.add_middleware(EarlyAuthMiddleware)
 
 _obs_enabled = os.environ.get("GATEWAY_OBSERVABILITY", "1").strip() != "0"
 if _obs_enabled:
