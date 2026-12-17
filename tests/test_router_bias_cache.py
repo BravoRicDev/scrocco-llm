@@ -102,3 +102,29 @@ def test_nessuna_scansione_globale_per_ogni_deployment():
         f"_provider_key chiamata {chiamate['n']} volte per {len(deps)} deployment "
         f"(limite {limite}): i conteggi vengono ricalcolati a ogni valutazione (O(N^2))"
     )
+
+
+def test_conteggi_invalidati_dal_reload():
+    """`GatewayConfig.reload()` sostituisce i campi sullo STESSO oggetto: la
+    cache dei conteggi provider/chiave va buttata, non resta quella vecchia."""
+    riga = "r{0},m{0},groq,https://p.test/v1,free,128,8000,5,{1},text\n"
+    fd, path = tempfile.mkstemp(suffix=".csv")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(HEADER + riga.format(0, "K-A"))
+        cfg = GatewayConfig(path, proxy_prefix="scrocco-llm-", seed=1)
+        router = Router(cfg, Policy.from_dict({}))
+        assert router._provider_key_counts("x", "K-A")[1] == 1
+        assert router._provider_key_counts("x", "K-NEW")[1] == 0
+        with open(path, "w") as f:
+            f.write(HEADER + riga.format(0, "K-A") + riga.format(1, "K-A")
+                    + riga.format(2, "K-NEW"))
+        cfg.reload()
+        reali = sum(1 for d in _deployments(cfg) if d.get("api_key") == "K-A")
+        assert reali == 2
+        n_a = sum(1 for lst in cfg.groups.values() for d in lst
+                  if d.get("api_key") == "K-A")
+        assert router._provider_key_counts("x", "K-A")[1] == n_a
+        assert router._provider_key_counts("x", "K-NEW")[1] >= 1
+    finally:
+        os.unlink(path)

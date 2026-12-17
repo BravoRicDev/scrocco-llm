@@ -45,6 +45,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -63,7 +64,7 @@ from . import repairlog
 from . import protocols as proto
 from .csvlearn import (learn_thinking_replay, learn_strip_reasoning,
                        learn_no_thinking, learn_content_string)
-from .policy import refill_out_budget
+from .policy import policy_int, refill_out_budget
 from .qc import check_response, check_sanity
 from .router import inject_identity, ErrorKind, estimate_tokens
 from .session_ctx import current_session
@@ -1848,20 +1849,70 @@ def _length_truncated_should_fail(finish_len, answer_total, req_max, comp,
     (cap del client: ruotare non cambierebbe l'esito)."""
     if not enabled or not finish_len or answer_total <= 0:
         return False
-    if req_max and comp is not None:
-        try:
-            if float(comp) >= float(req_max) - 2:
-                return False                  # cap del client
-        except (TypeError, ValueError):
-            pass
+    if _is_client_length_cap(req_max, comp, answer_total):
+        return False                          # cap del client
     return True
+
+
+def _client_max_tokens(payload) -> int | None:
+    """Limite di output CHIESTO dal client: primo valore valido > 0 fra
+    `max_tokens` e `max_completion_tokens` del payload ORIGINALE (il clamp del
+    gateway lavora su una copia: per quello c'e' il ramo `clamp-truncated`)."""
+    if not isinstance(payload, dict):
+        return None
+    for k in ("max_tokens", "max_completion_tokens"):
+        v = payload.get(k)
+        if isinstance(v, bool):
+            continue
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n
+    return None
+
+
+# Stima token dal testo quando l'usage manca (o e' 0 pur con contenuto):
+# chars/4 (= default di policy.estimate_divisor) e soglia 80% del limite
+# del client (o req_max-2 se piu' bassa: limiti piccoli). Prudente: un cap
+# INTERNO del provider molto sotto il limite chiesto (es. 4096 su 8000)
+# resta troncamento non voluto; reasoning escluso -> sottostima -> ruota.
+_CLIENT_CAP_EST_DIVISOR = 4.0
+_CLIENT_CAP_EST_RATIO = 0.8
+
+
+def _is_client_length_cap(req_max, comp, answer_chars) -> bool:
+    """True se un finish_reason=length e' il troncamento VOLUTO dal client
+    (si e' fermato sul max_tokens/max_completion_tokens che ha chiesto lui):
+    la risposta va consegnata cosi', senza rotazione ne' penale.
+    - `comp` (usage.completion_tokens) noto e > 0: comp >= req_max - 2;
+    - altrimenti stima dal testo: answer_chars/4 >= min(req_max-2, 0.8*req_max);
+    - nessun limite del client o nessun dato: False (comportamento di prima)."""
+    try:
+        rm = float(req_max) if req_max else 0.0
+    except (TypeError, ValueError):
+        return False
+    if rm <= 0:
+        return False
+    try:
+        c = float(comp) if comp is not None else 0.0
+    except (TypeError, ValueError):
+        c = 0.0
+    if c > 0:
+        return c >= rm - 2
+    try:
+        est = float(answer_chars or 0) / _CLIENT_CAP_EST_DIVISOR
+    except (TypeError, ValueError):
+        return False
+    return est > 0 and est >= min(rm - 2, _CLIENT_CAP_EST_RATIO * rm)
 
 
 def _soft_cooldown_sec(router, unique: str) -> int:
     """Secondi di cooldown per un fallimento SOFT (troncato/zero-answer), con
     escalation dolce sui fallimenti recenti (gemella di main._soft_cd)."""
-    base = int(getattr(router.policy.qc_json, "watchdog_cooldown_sec", 90)
-               or 90)
+    base = policy_int(router.policy.qc_json, "watchdog_cooldown_sec", 90,
+                      falsy=0)
     try:
         _f24 = router.stats_for(unique).fail_count_24h
     except Exception:                        # noqa: BLE001
@@ -2408,9 +2459,12 @@ def _retry_after_of(resp: httpx.Response) -> float | None:
     if not v:
         return None
     try:
-        return max(1.0, float(v.strip()))
+        f = float(v.strip())
     except ValueError:
         return None
+    if not math.isfinite(f):
+        return None
+    return max(1.0, min(f, QUOTA_MAX_COOLDOWN_S))
 
 
 def _rate_limits_from(resp: httpx.Response) -> dict:
@@ -4048,8 +4102,7 @@ class _NonStreamFallback:
             self._frh = self._ch0h.get("finish_reason") \
                 if isinstance(self._ch0h, dict) else None
             if self._frh == "length":
-                self._req_maxh = (self.payload.get("max_tokens")
-                             or self.payload.get("max_completion_tokens"))
+                self._req_maxh = _client_max_tokens(self.payload)
                 self._cth = (self.data.get("usage") or {}).get(
                     "completion_tokens") \
                     if isinstance(self.data, dict) else None
@@ -4074,6 +4127,10 @@ class _NonStreamFallback:
                     raise UpstreamError(
                         503, "catena esaurita, risposta troncata",
                         final=True)
+                if _answer_text(self.data):
+                    log.info("[length] cap del client %s: max_tokens=%s "
+                             "completion=%s -> consegno", self.cur,
+                             self._req_maxh, self._cth)
 
     def _record_success(self):
         """Successo: metriche, qualita', vincitore di escalation e sessione."""

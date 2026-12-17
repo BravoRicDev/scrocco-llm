@@ -394,3 +394,106 @@ def test_non_timeout_reason_unaffected():
     classic = r.mark_failed(d["unique"], reason="http_429")
     assert classic == 1800                              # nessun x10
     os.unlink(p)
+
+# ------------------------------------------- seconds esplicito non finito
+def test_mark_failed_non_finite_seconds_no_crash_no_infinite_cooldown():
+    r, p = _make_router()
+    d = _dep(r, f"{BASE}-1000k", "K-A")
+    for bad in (float("inf"), float("nan"), float("-inf")):
+        r.clear_cooldown(d["unique"])
+        cd = r.mark_failed(d["unique"], seconds=bad, reason="http_429",
+                           status=429)
+        assert 1.0 <= cd <= r.policy.max_cooldown_sec
+        assert r._cooldown[d["unique"]] - time.time() <= r.policy.max_cooldown_sec + 1
+    os.unlink(p)
+
+
+def test_mark_failed_huge_seconds_capped_long_legit_kept():
+    r, p = _make_router()
+    d = _dep(r, f"{BASE}-1000k", "K-A")
+    assert r.mark_failed(d["unique"], seconds=1e300, reason="http_429",
+                         status=429) == 7 * 86400.0
+    r.clear_cooldown(d["unique"])
+    # Retry-After lungo ma legittimo: invariato (oltre max_cooldown_sec)
+    assert r.mark_failed(d["unique"], seconds=86400, reason="http_429",
+                         status=429) == 86400
+    r.clear_cooldown(d["unique"])
+    assert r.mark_failed(d["unique"], seconds=60, reason="http_429",
+                         status=429) == 60
+    os.unlink(p)
+
+
+# ------------------------------------ parametri di policy a 0 (valore valido)
+def test_policy_zero_cooldown_linear_mult_min():
+    r, p = _make_router()
+    r.policy = Policy.from_dict({"cooldown_linear_mult_min": 0,
+                                 "cooldown_jitter_ratio": 0,
+                                 "cooldown_jitter_sec_max": 0})
+    d = _dep(r, f"{BASE}-1000k", "K-A")
+    r.mark_failed(d["unique"], reason="http_500")
+    assert r.mark_failed(d["unique"], reason="http_401") == 1800   # piatto
+    assert r.escalate_cooldown(90, 5) == 90 + 0.1 * 1800
+    os.unlink(p)
+
+
+def test_policy_zero_chronic_fail_cooldown_sec():
+    r, p = _make_router(max_fail=2)
+    r.policy.chronic_fail_cooldown_sec = 0
+    d = _dep(r, f"{BASE}-1000k", "K-A")
+    r.mark_failed(d["unique"], seconds=30, reason="http_429", status=429)
+    assert r.mark_failed(d["unique"], seconds=30, reason="http_429",
+                         status=429) == 30               # nessun floor 2h
+    r._cooldown[d["unique"]] = time.time() + 10
+    assert r.mark_failed_double_residual(d["unique"], reason="http_500") <= 21
+    os.unlink(p)
+
+
+def test_policy_zero_hunt_backoff_sec():
+    r, p = _make_router()
+    r.policy = Policy.from_dict({"hunt_backoff_sec": 0})
+    t0 = time.time()
+    r.note_hunt("ses-z", 1000, gained=False)
+    st = next(iter(r._hunt_state.values()))
+    assert st["backoff_until"] <= time.time() and st["backoff_until"] >= t0
+    os.unlink(p)
+
+
+def test_policy_zero_rate_hint_remaining_max():
+    r, p = _make_router()
+    r.policy = Policy.from_dict({"rate_hint_remaining_max": 0})
+    d = _dep(r, f"{BASE}-1000k", "K-A")
+    tag = r._key_tag(d["unique"])
+    r._key_hints = {tag: (time.time(), 3)}
+    assert r._key_fault_blocked(d["unique"]) is False   # 3 rimanenti > soglia 0
+    r._key_hints = {tag: (time.time(), 0)}
+    assert r._key_fault_blocked(d["unique"]) is True
+    os.unlink(p)
+
+
+def test_policy_zero_watchdog_cooldown_sec(monkeypatch):
+    r, p = _make_router()
+    r.policy = Policy.from_dict({"qc_json": {"watchdog_cooldown_sec": 0}})
+    monkeypatch.setattr(gw_state, "router", r)
+    assert stream_verdicts._soft_cd(1) == 0
+    from app.forwarder import _soft_cooldown_sec
+    d = _dep(r, f"{BASE}-1000k", "K-A")
+    assert _soft_cooldown_sec(r, d["unique"]) == 0
+    r.policy = Policy.from_dict({})
+    assert stream_verdicts._soft_cd(1) == 90         # default invariato
+    os.unlink(p)
+
+
+def test_policy_zero_stream_hedge_min_max_ms(monkeypatch):
+    r, p = _make_router()
+    d = _dep(r, f"{BASE}-1000k", "K-A")
+    monkeypatch.setattr(r, "bucket_latency_ms", lambda *a, **k: 500.0)
+    r.policy = Policy.from_dict({"qc_json": {
+        "stream_hedge_delay_ms": 1500, "stream_hedge_min_ms": 0}})
+    assert r.hedge_delay_ms(d["unique"], 1000) == 300    # 500*0.6, niente min 800
+    r.policy = Policy.from_dict({"qc_json": {
+        "stream_hedge_delay_ms": 1500, "stream_hedge_min_ms": 100,
+        "stream_hedge_max_ms": 0}})
+    assert r.hedge_delay_ms(d["unique"], 1000) == 100    # max 0 -> max=min
+    r.policy = Policy.from_dict({"qc_json": {"stream_hedge_delay_ms": 1500}})
+    assert r.hedge_delay_ms(d["unique"], 1000) == 800    # default invariati
+    os.unlink(p)

@@ -74,6 +74,7 @@ from .effort import max_inflight_effective, scale_speculation, spinta
 from .schemaout import enforce_response, schemaout_config_from_policy
 from .sse_utils import (
     _buffered_answer_text,
+    _buffered_completion_tokens,
     _collapse_sse_field,
     _merge_qc_tool_calls,
     _peek_stream,
@@ -183,6 +184,7 @@ class _StreamFallback:
                 # deve 500-are la richiesta: cooldown corto + rotazione, 503 solo
                 # se non resta nulla.
                 self.exc = _exc_exc
+                await _discard_stream(getattr(self, "gen", None), getattr(self, "pending", None))
                 self._on_unexpected_exception()
                 _resp = self._last_resort_after_exception()
                 if _resp is not None:
@@ -288,6 +290,7 @@ class _StreamFallback:
         """Apre il tentativo sul deployment corrente: contatori, stato di rimedio per-tentativo, note_start."""
         self.tried += 1
         self._maxtok.clear()
+        self._synth = []
         self._so_rewrite = False
         self._so_text = ""
         self.attempts.append(self.dep["unique"])
@@ -647,15 +650,22 @@ class _StreamFallback:
         # parziale. Se invece il client ha chiesto max_tokens ed e' stato
         # raggiunto (stima answer_chars/4) la risposta e' voluta -> content.
         if self.verdict == "length_truncated":
-            self._req_max = self.payload.get("max_tokens") or self.payload.get("max_completion_tokens")
+            self._req_max = fwd._client_max_tokens(self.payload)
             self._ans_chars = len(_buffered_answer_text(self.prebuf))
-            self._capped = False
-            try:
-                if self._req_max and self._ans_chars > 0:
-                    self._capped = (self._ans_chars / 4.0) >= float(self._req_max) - 2
-            except (TypeError, ValueError):
-                self._capped = False
+            # usage finale gia' bufferizzato (il peek in hold lo attende dopo
+            # il finish_reason=length); assente -> stima dal testo.
+            self._len_comp = _buffered_completion_tokens(self.prebuf)
+            self._capped = bool(
+                self._ans_chars > 0 and fwd._is_client_length_cap(self._req_max, self._len_comp, self._ans_chars)
+            )
             if self._capped:
+                log.info(
+                    "[length] cap del client %s: max_tokens=%s completion=%s answer=%d char -> consegno",
+                    self.dep["unique"],
+                    self._req_max,
+                    self._len_comp,
+                    self._ans_chars,
+                )
                 self.verdict = "content"
 
     def _apply_content_remedies(self):
@@ -1625,6 +1635,8 @@ class _StreamFallback:
             gw_state.router.note_end(self.dep["unique"], self.ctx)
         except Exception:
             report_suppressed("main._StreamFallback._on_unexpected_exception")
+        gw_state.router.key_lease_release(self._lease)  # P2-8
+        self._lease = None
         self._fail(self.dep["unique"], seconds=_soft_cd(gw_state.router.stats_for(self.dep["unique"]).fail_count_24h))
         self.nxt = (
             self._next_filtered(self.profile, self.dep, self.need, self.scope, ctx=self.ctx, tried=self.tried_set, requested_group=self.requested_group)

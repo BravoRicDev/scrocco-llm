@@ -1238,6 +1238,9 @@ class GatewayConfig:
             self.chains_cap = shadow.chains_cap
             self.cap_counts = shadow.cap_counts
             self.alias_groups = shadow.alias_groups
+            # cache agganciate a QUESTO oggetto (Router._provider_key_counts):
+            # i campi sono cambiati sul posto, quindi va invalidata a mano.
+            self.__dict__.pop("_provider_key_counts_cache", None)
             # diff strutturato: cosa e' cambiato in questo reload (log CLOG)
             if old_rows is not None:
                 _emit_config_diff(_config_diff(old_rows, new_rows))

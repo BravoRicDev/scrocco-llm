@@ -635,7 +635,7 @@ def _conv_name_map(body: dict | None) -> dict[str, str]:
         if n in taken or n in out:
             continue
         s = re.sub(r"\.{2,}", ".", re.sub(r"[^A-Za-z0-9_.-]", "_", n))
-        s = s.strip(".")[:250] or "fn"
+        s = s[:250].strip(".") or "fn"
         base, k = s, 1
         while s in taken:
             k += 1
@@ -787,6 +787,7 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
     pending: list[list[str]] = []        # [id client, id inviato] aperte
     used_ids: set[str] = set()
     n_calls = 0
+    prefill = False                      # ultimo messaggio = assistant testuale
 
     def _close_pending():
         # Mistral: "Not the same number of function calls and responses"
@@ -802,6 +803,7 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
         role = m.get("role")
         content = m.get("content")
         text = _parts_to_text(content)
+        prefill = role == "assistant" and bool(text)
         if role in ("system", "developer"):
             if text:
                 instructions.append(text)
@@ -865,7 +867,14 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
     _close_pending()
     if inputs and inputs[-1].get("role") == "assistant":
         # "Expected last role User or Tool (or Assistant with prefix True)"
-        inputs[-1]["prefix"] = True
+        if prefill:
+            inputs[-1]["prefix"] = True
+        else:
+            # l'ULTIMO messaggio sorgente non ha prodotto input (solo
+            # immagine/audio, vuoto, `system` in coda): l'assistant in coda
+            # e' vecchio, NON un prefill -> segnaposto user.
+            inputs.append({"role": "user",
+                           "content": "[contenuto non testuale omesso]"})
     out: dict[str, Any] = {"model": dep.get("model") or body.get("model"),
                            "inputs": inputs}
     if instructions:

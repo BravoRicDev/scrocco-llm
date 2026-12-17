@@ -19,6 +19,7 @@ denial reasons are logged so agents can self-debug 401s.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import secrets
@@ -58,6 +59,14 @@ def generate_client_key(prefix: str = "sk") -> str:
 
 def _mask(key: str) -> str:
     return f"{key[:6]}..." if len(key) > 10 else "***"
+
+
+def _same_key(a, b) -> bool:
+    """Confronto a tempo costante di due chiavi (bytes UTF-8: compare_digest
+    su str accetta solo ASCII). Non-stringhe -> False, come `==`."""
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 @dataclass
@@ -113,15 +122,15 @@ class AuthManager:
                               "Authentication Error, No api key passed in.")
 
         # master key -> admin
-        if key == self.master_key:
+        if _same_key(key, self.master_key):
             res = AuthResult(True, None, "master")
         else:
             # override chiavi CUSTOM per profilo (policy.client_keys):
             # match esatto -> autenticato; se un profilo HA l'override, la
             # chiave deterministica sk-<profilo> viene DISATTIVATA.
             ck = self._client_keys() if self._client_keys is not None else {}
-            custom_profile = next((p for p, v in ck.items() if key == v),
-                                  None)
+            custom_profile = next((p for p, v in ck.items()
+                                   if _same_key(key, v)), None)
             pname = key[3:] if key.startswith("sk-") else None
             if custom_profile:
                 res = AuthResult(True, custom_profile, "local")

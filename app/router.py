@@ -1613,7 +1613,7 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         st = hs.setdefault((session_id, _ctx_bucket(ctx_est)), {"races": deque(), "backoff_until": 0.0})
         st["races"].append(now)
         if not gained:
-            st["backoff_until"] = now + policy_float(self.policy, "hunt_backoff_sec", 600)
+            st["backoff_until"] = now + policy_float(self.policy, "hunt_backoff_sec", 600, falsy=0)
 
     def _is_slow_dep(self, unique: str, ctx_est=None) -> bool:
         """True se la latenza del deployment supera la soglia di rotazione
@@ -5540,7 +5540,7 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         # minore nel dim corrente, PRIMA di escalationare a -go/fallback. Stessa
         # soglia degli "stantii" della scala: un cooldown fresco non si tocca.
         _chronic_thr = max(1, policy_int(self.policy, "cooldown_retry_max_fail_24h", 10))
-        _stale_age = policy_float(self.policy, "stale_cooldown_retry_sec", 300)
+        _stale_age = policy_float(self.policy, "stale_cooldown_retry_sec", 300, falsy=0)
         _cooled = [
             d
             for d in self.config.groups.get(group_name, [])
@@ -5721,7 +5721,7 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         _defer_go = _cautious or _zen_first
         skip = max(1, int(getattr(pol, "ladder_skip_after", 4) or 4))
         stale_max = max(0, int(getattr(pol, "ladder_stale_max", 3) or 0))
-        age = float(getattr(pol, "stale_cooldown_retry_sec", 300) or 300)
+        age = policy_float(pol, "stale_cooldown_retry_sec", 300, falsy=0)
         # Leva B: un deployment "cronico" (tanti fallimenti nelle ultime 24h)
         # NON va riesumato dagli step di ri-tentativo ordinari (stantii/ultima
         # spiaggia): è statisticamente rotto, riprovarlo ogni 5 minuti rallenta

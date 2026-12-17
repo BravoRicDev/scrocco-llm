@@ -172,3 +172,20 @@ def test_sniff_writes_index(tmp_path):
         assert '"status": 200' in text
     finally:
         _reset_sniff()
+
+
+# ------------------------------------------------- Retry-After non finito
+@pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "1e999", "Infinity"])
+def test_retry_after_non_finite_header_ignored(retry_floor, raw):
+    r = httpx.Response(429, headers={"retry-after": raw})
+    assert forwarder._retry_after_of(r) is None
+    assert forwarder._retry_after_from(r, "") is None
+
+
+def test_retry_after_huge_header_capped(retry_floor):
+    forwarder.set_retry_after_floor(10)
+    r = httpx.Response(429, headers={"retry-after": "1e300"})
+    assert forwarder._retry_after_from(r, "") == forwarder.QUOTA_MAX_COOLDOWN_S
+    # un valore lungo ma legittimo (quota giornaliera) resta invariato
+    r = httpx.Response(429, headers={"retry-after": "86400"})
+    assert forwarder._retry_after_from(r, "") == 86400.0

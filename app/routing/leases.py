@@ -13,6 +13,7 @@ app/router.py senza modifiche di logica.
 from __future__ import annotations
 
 import logging
+import secrets
 import time
 
 from ..policy import policy_float, policy_int
@@ -65,7 +66,8 @@ class KeyLeaseMixin:
         ent = self._key_leases().setdefault(key, [])
         if cap and len(ent) >= cap:
             return None
-        tok = "%s|%s|%d" % (key[:12], dep.get("unique"), now)
+        # suffisso casuale: due lease nello stesso secondo restano distinte
+        tok = "%s|%s|%d|%s" % (key[:12], dep.get("unique"), now, secrets.token_hex(4))
         self._lease_put(dep, tok, now)
         return (key, tok)
 

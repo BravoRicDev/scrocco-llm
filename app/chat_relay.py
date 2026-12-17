@@ -20,7 +20,7 @@ from . import metrics
 from . import state as gw_state
 from .chat_helpers import _cached_tokens_of, _emit_summary, _note_fb_refund
 from .fakecall import TemplateTokenStripper
-from .forwarder import StreamLoopDetected, _length_truncated_should_fail
+from .forwarder import StreamLoopDetected, _client_max_tokens, _length_truncated_should_fail
 from .router import _prompt_chars
 from .sse_utils import _answer_chars, _collapse_sse_content, _sse_data_objs, _strip_sse_content
 from .stream_verdicts import _discard_stream, _payload_text_empty, _soft_cd
@@ -40,8 +40,14 @@ class _ClientRelay:
 
     async def run(self):
         if self.fb._synth:
-            for self._b in self.fb._synth:
-                yield self._b
+            try:
+                for self._b in self.fb._synth:
+                    yield self._b
+            finally:
+                # la risposta sintetica sostituisce lo stream upstream: va
+                # chiuso e l'inflight rilasciato (qui `_on_stream_end` non gira).
+                await _discard_stream(self.fb.gen, self.fb.pending)
+                gw_state.router.note_end(self.fb.dep["unique"], self.fb.ctx)
             _emit_summary(
                 ses=self.fb.ses or "-",
                 req=self.fb.req or "-",
@@ -124,7 +130,7 @@ class _ClientRelay:
         self.saw_finish_reason = False  # QUALSIASI finish_reason non nullo
         self.last_finish_reason: str | None = None  # ultimo finish_reason visto
         self.had_tool_calls = False  # tool_calls visti (D2/C)
-        self.req_max_tokens = self.fb.payload.get("max_tokens") or self.fb.payload.get("max_completion_tokens")
+        self.req_max_tokens = _client_max_tokens(self.fb.payload)
 
 
 

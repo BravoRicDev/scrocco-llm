@@ -11,6 +11,7 @@ import time
 from fastapi.responses import JSONResponse
 from . import metrics
 from . import state as gw_state
+from .policy import policy_int
 from .suppressed import report_suppressed
 from .forwarder import (
     _MODEL_MISSING_RE,
@@ -50,7 +51,7 @@ def _soft_cd(fail_24h: int = 0) -> int:
     disponibile.
     """
 
-    base = int(getattr(gw_state.router.policy.qc_json, "watchdog_cooldown_sec", 90) or 90)
+    base = policy_int(gw_state.router.policy.qc_json, "watchdog_cooldown_sec", 90, falsy=0)
     return int(gw_state.router.escalate_cooldown(base, fail_24h))
 
 

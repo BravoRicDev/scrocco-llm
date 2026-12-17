@@ -430,7 +430,14 @@ class CooldownMixin:
         for g in dead_ew:
             _ewd.pop(g, None)
         # [Blocco 1] Cleanup _stats: rimuovi entry vecchie di 48h (fix memoria)
-        stale_stats = [u for u, s in self._stats.items() if now - s.last_used > 172800]  # 48h
+        # eta' = ultima attivita' QUALSIASI (uso, fallimento, successo): i dep
+        # sondati solo da autoprobe/wake-sweep hanno last_used=0 e perderebbero
+        # i contatori (fail_count_24h/probe_fail_streak) a ogni giro.
+        stale_stats = [
+            u
+            for u, s in self._stats.items()
+            if s.inflight <= 0 and now - max(s.last_used, s.last_fail_ts, s.last_success_ts) > 172800
+        ]  # 48h
         for u in stale_stats:
             del self._stats[u]
         # [Blocco 1] Cleanup _cap_strikes: rimuovi strike vecchi di 7gg

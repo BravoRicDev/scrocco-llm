@@ -600,3 +600,127 @@ def test_client_disconnect_aborts_upstream_and_no_cooldown(M, monkeypatch):
 def _monotonic():
     import time as _t
     return _t.monotonic()
+
+
+# ------------------------------------------- tool call testuali (synth)
+_TXT_TC = (b'data: {"choices":[{"delta":{"content":"<function=read>'
+           b'<parameter=filePath>/x.txt</parameter></function>'
+           + b" " * 60 + b'"}}]}\n\n')
+_TXT_TOOLS = [{"type": "function",
+               "function": {"name": "read", "parameters": {}}}]
+_STOP_DONE = [b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+              b"data: [DONE]\n\n"]
+
+
+def _tracked_stream_response(seq, closed):
+    """`seq[i]` = chunk dell'i-esimo tentativo; `closed` conta i generator
+    upstream chiusi (finally)."""
+    calls = []
+
+    async def _stream_response(dep, payload, **kwargs):
+        calls.append(dep["unique"])
+        chunks = seq[min(len(calls) - 1, len(seq) - 1)]
+
+        async def _gen():
+            try:
+                for c in chunks:
+                    yield c
+            finally:
+                closed.append(dep["unique"])
+        return _gen()
+    return _stream_response, calls
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_synth_text_toolcall_releases_inflight_and_stream(M, monkeypatch, hold):
+    """Tool call testuale convertita (ramo `_synth` del relay): a fine
+    risposta inflight torna a zero e lo stream upstream viene chiuso."""
+    _set(M, hold=hold)
+    dep = register_fake_deployment()
+    monkeypatch.setattr(chat_stream, "looks_like_fake_tool_call",
+                        lambda *a, **k: None)
+    closed = []
+    sr, _calls = _tracked_stream_response([[_TXT_TC] + _STOP_DONE], closed)
+    monkeypatch.setattr(gw_state.forwarder, "stream_response", sr)
+    st = gw_state.router.stats_for(dep["unique"])
+    before = (st.inflight, st.inflight_tokens)
+
+    async def _run():
+        payload = {"model": dep["model"], "tools": _TXT_TOOLS, "stream": True,
+                   "messages": [{"role": "user", "content": "ciao"}]}
+        resp = await chat_stream._stream_with_fallback(
+            "test", dep, payload, scope="chain", ctx=1000)
+        assert isinstance(resp, StreamingResponse)
+        out = await _drain(resp)
+        return out, list(closed)
+    out, closed_at_end = asyncio.run(_run())
+    assert b'"tool_calls"' in out
+    st = gw_state.router.stats_for(dep["unique"])
+    assert (st.inflight, st.inflight_tokens) == before
+    assert closed_at_end == [dep["unique"]]
+
+
+def test_synth_not_carried_over_to_next_attempt(M, monkeypatch):
+    """La tool call sintetica di un tentativo SCARTATO (fake_tool_call) non
+    deve essere emessa al posto della risposta del deployment successivo."""
+    _set(M, hold=False)
+    a = register_fake_deployment()
+    b = register_fake_deployment(name=a["group"], idx=1)
+    verdicts = iter(["pat"])
+    monkeypatch.setattr(chat_stream, "looks_like_fake_tool_call",
+                        lambda *x, **k: next(verdicts, None))
+    monkeypatch.setattr(
+        gw_state.router, "force_escalation",
+        lambda *x, **k: b if b["unique"] not in (k.get("tried") or set())
+        else None)
+    closed = []
+    sr, calls = _tracked_stream_response(
+        [[_TXT_TC] + _STOP_DONE,
+         [b'data: {"choices":[{"delta":{"content":"RISPOSTA VERA DEL '
+          b'SECONDO deployment, abbastanza lunga"}}]}\n\n'] + _STOP_DONE],
+        closed)
+    monkeypatch.setattr(gw_state.forwarder, "stream_response", sr)
+
+    async def _run():
+        payload = {"model": a["model"], "tools": _TXT_TOOLS, "stream": True,
+                   "messages": [{"role": "user", "content": "ciao"}]}
+        resp = await chat_stream._stream_with_fallback(
+            "test", a, payload, scope="chain", ctx=1000)
+        assert isinstance(resp, StreamingResponse)
+        return await _drain(resp)
+    out = asyncio.run(_run())
+    assert calls == [a["unique"], b["unique"]]
+    assert b"SECONDO" in out
+    assert b'"tool_calls"' not in out
+    for d in (a, b):
+        assert gw_state.router.stats_for(d["unique"]).inflight == 0
+
+
+def test_unexpected_exception_closes_stream_and_lease(M, monkeypatch):
+    """Eccezione imprevista a stream gia' aperto: l'upstream viene chiuso e
+    la lease per chiave rilasciata (come `_close_rejected_attempt`)."""
+    _set(M, hold=False)
+    dep = register_fake_deployment()
+    monkeypatch.setattr(gw_state.router.policy, "key_concurrency_enabled",
+                        True, raising=False)
+
+    def _boom(*a, **k):
+        raise RuntimeError("parser rotto")
+    monkeypatch.setattr(chat_stream, "parse_text_toolcalls", _boom)
+    stub_fallback_chain(monkeypatch, gw_state.router, [])
+    closed = []
+    sr, _calls = _tracked_stream_response([[_TXT_TC] + _STOP_DONE], closed)
+    monkeypatch.setattr(gw_state.forwarder, "stream_response", sr)
+
+    async def _run():
+        payload = {"model": dep["model"], "tools": _TXT_TOOLS, "stream": True,
+                   "messages": [{"role": "user", "content": "ciao"}]}
+        resp = await chat_stream._stream_with_fallback(
+            "test", dep, payload, scope="chain", ctx=1000)
+        return resp, list(closed), gw_state.router.key_inflight(dep)
+    resp, closed_at_return, leases = asyncio.run(_run())
+    gw_state.router._key_leases().clear()
+    assert isinstance(resp, JSONResponse) and resp.status_code == 503
+    assert closed_at_return == [dep["unique"]]
+    assert leases == 0
+    assert gw_state.router.stats_for(dep["unique"]).inflight == 0

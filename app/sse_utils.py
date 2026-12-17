@@ -363,6 +363,21 @@ def _buffered_answer_text(buffered) -> str:
     return "".join(parts)
 
 
+def _buffered_completion_tokens(buffered):
+    """usage.completion_tokens dell'ULTIMO chunk con usage nei chunk bufferizzati
+    (None se nessun usage: provider senza usage o usage non ancora arrivato)."""
+    comp = None
+    for chunk in buffered or []:
+        for obj in _sse_data_objs(chunk):
+            u = obj.get("usage")
+            if isinstance(u, dict) and u.get("completion_tokens") is not None:
+                comp = u.get("completion_tokens")
+    return comp
+
+
+_LEN_USAGE_GRACE_S = 2.0  # attesa max del chunk usage dopo finish=length (hold)
+
+
 async def _peek_stream(
     gen,
     first_content_ms: int,
@@ -411,6 +426,10 @@ async def _peek_stream(
     saw_done = False
     buffered_bytes = 0
     hold = bool(hold_until_finish)
+    # hold + finish_reason=length: prima del verdetto si attende (breve) il
+    # chunk usage finale (OpenAI/adapter lo mandano DOPO il finish): serve al
+    # chiamante per riconoscere il cap del client da completion_tokens.
+    len_wait = False
     # FIX: cap difensivo anti-memoria. In condizioni normali si esce dopo
     # min_chars (40 char): il cap scatta SOLO su upstream patologici che
     # floodano stream reasoning-only senza contenuto di risposta.
@@ -471,6 +490,8 @@ async def _peek_stream(
                 remaining = min(remaining, max(0.0, deadline - time.monotonic()))
                 if remaining <= 0:
                     return "timeout", buffered, None, meta
+            if len_wait:
+                remaining = min(remaining, _LEN_USAGE_GRACE_S)
         else:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -478,6 +499,11 @@ async def _peek_stream(
         task = asyncio.ensure_future(gen.__anext__())
         done, _ = await asyncio.wait({task}, timeout=remaining)
         if not done:
+            if len_wait:
+                # usage mai arrivato: verdetto length come prima (la lettura
+                # in volo la gestisce il chiamante, come per 'timeout').
+                v, b, _p, m = _eof()
+                return v, b, task, m
             return "timeout", buffered, task, meta
         try:
             chunk = task.result()
@@ -487,8 +513,12 @@ async def _peek_stream(
             # TIMEOUT del TRASPORTO (l'upstream "appende" senza rispondere ne'
             # fallire con codice): danno REALE, tempo perso -> verdict
             # 'timeout' (cooldown lungo via reason=timeout), NON 'empty_eof'.
+            if len_wait:
+                return _eof()  # dopo finish=length: verdetto length come prima
             return "timeout", buffered, None, meta
         except Exception:
+            if len_wait:
+                return _eof()
             return "empty_eof", buffered, None, meta
         buffered.append(chunk)
         buffered_bytes += len(chunk)
@@ -541,6 +571,9 @@ async def _peek_stream(
                 return ("content", buffered, None, meta) if answer_chars > 0 else _eof()
             if include_reasoning and saw_reasoning:
                 return "content", buffered, None, meta
+        if len_wait and (saw_fr_here or b"[DONE]" in chunk or any(isinstance(o.get("usage"), dict) for o in _sse_data_objs(chunk))):
+            meta["finish_reason"] = "length"
+            return _eof()
         if b"[DONE]" in chunk:
             saw_done = True
             if answer_chars > 0 or saw_tool_calls or (include_reasoning and saw_reasoning):
@@ -548,8 +581,12 @@ async def _peek_stream(
             return _eof()
         if hold and saw_fr_here:
             if meta.get("finish_reason") == "length":
-                # troncatura (con o senza answer): mai content, vedi _eof()
-                return _eof()
+                # troncatura (con o senza answer): mai content, vedi _eof().
+                # Usage gia' nel chunk -> subito; altrimenti si attende.
+                if any(isinstance(o.get("usage"), dict) for o in _sse_data_objs(chunk)):
+                    return _eof()
+                len_wait = True
+                continue
             if answer_chars > 0 or saw_tool_calls or (include_reasoning and saw_reasoning):
                 return "content", buffered, None, meta
             return _eof()

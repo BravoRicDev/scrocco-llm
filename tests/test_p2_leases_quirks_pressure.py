@@ -212,3 +212,20 @@ def test_admin_pressure_clear_e_state(client):
     assert c.post("/admin/pressure/clear",
                   headers={"Authorization": "Bearer sbagliata"},
                   json={}).status_code in (401, 403)
+
+
+def test_lease_stesso_secondo_rilascio_indipendente(mk, monkeypatch):
+    """Due lease prese nello STESSO secondo sulla stessa chiave hanno token
+    distinti: rilasciarne una non toglie anche l'altra."""
+    r = mk(key_concurrency_enabled=True, key_concurrency_max=5)
+    a = _dep(r, "K-A")
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.25)
+    l1 = r.key_lease_acquire(a)
+    l2 = r.key_lease_acquire(a)
+    assert l1 != l2 and r.key_inflight(a) == 2
+    r.key_lease_release(l1)
+    assert r.key_inflight(a) == 1
+    r.key_lease_release(l1)                        # doppio rilascio: innocuo
+    assert r.key_inflight(a) == 1
+    r.key_lease_release(l2)
+    assert r.key_inflight(a) == 0

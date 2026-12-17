@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import time
 
 from .estimate import ErrorKind, _is_quota_evidence
@@ -68,6 +69,19 @@ class FailureMixin:
         - `status`: codice HTTP upstream per la classificazione key/provider.
         Ritorna i secondi applicati.
         """
+        # `seconds` esplicito non finito (inf/NaN da un Retry-After anomalo):
+        # vale come assente (escalation standard); uno enorme e' limitato al
+        # tetto piu' alto gia' previsto (max_cooldown_sec / quota 7 giorni).
+        if seconds is not None:
+            try:
+                seconds = float(seconds)
+            except (TypeError, ValueError, OverflowError):
+                seconds = None
+            else:
+                if not math.isfinite(seconds):
+                    seconds = None
+                else:
+                    seconds = min(seconds, max(float(self.policy.max_cooldown_sec), 7 * 86400.0))
         # [Blocco 1] Aggiorna reputation scoring
         self.record_failure(unique, reason, status)
 
@@ -136,7 +150,7 @@ class FailureMixin:
             mode = getattr(pol, "cooldown_mode", "linear") or "linear"
             if mode == "linear":
                 base_m = max(1, int(getattr(pol, "cooldown_base_min", 30) or 30))
-                mult_m = max(0, int(getattr(pol, "cooldown_linear_mult_min", 30) or 30))
+                mult_m = max(0, policy_int(pol, "cooldown_linear_mult_min", 30, falsy=0))
                 seconds = (base_m + mult_m * (s.fail_count_24h - 1)) * 60.0
                 seconds = min(seconds, float(pol.max_cooldown_sec))
             elif pol.cooldown_escalation and s.fail_streak > 1:
@@ -186,7 +200,7 @@ class FailureMixin:
         # deve essere ritentato a breve. clear_cooldown su successo lo azzera.
         thr = max(1, int(getattr(pol, "cooldown_retry_max_fail_24h", 10) or 10))
         if s.fail_count_24h >= thr and kind != ErrorKind.QUOTA_RESET and not _is_quota:
-            floor_cd = max(1.0, float(getattr(pol, "chronic_fail_cooldown_sec", 7200) or 7200))
+            floor_cd = max(1.0, policy_float(pol, "chronic_fail_cooldown_sec", 7200, falsy=0))
             seconds = min(max(seconds, floor_cd), float(pol.max_cooldown_sec))
         if kind != ErrorKind.QUOTA_RESET:
             seconds = self._apply_jitter(seconds, unique)
@@ -309,7 +323,7 @@ class FailureMixin:
         ttl = max(1.0, policy_float(self.policy, "rate_hint_ttl_sec", 20.0))
         if now - ts > ttl:
             return False
-        cap = policy_int(self.policy, "rate_hint_remaining_max", 5)
+        cap = policy_int(self.policy, "rate_hint_remaining_max", 5, falsy=0)
         return rem <= cap
 
     def note_rate_limit(self, unique: str, rl: dict) -> None:
@@ -392,7 +406,7 @@ class FailureMixin:
         if n <= 1:
             return float(base_seconds)
         base_m = max(1, policy_int(self.policy, "cooldown_base_min", 30))
-        mult_m = max(0, policy_int(self.policy, "cooldown_linear_mult_min", 30))
+        mult_m = max(0, policy_int(self.policy, "cooldown_linear_mult_min", 30, falsy=0))
         potent = (base_m + mult_m * max(0, n - 1)) * 60.0
         potent = min(potent, policy_float(self.policy, "max_cooldown_sec", 18000))
         return min(float(base_seconds) + 0.1 * potent, policy_float(self.policy, "max_cooldown_sec", 18000))
@@ -440,7 +454,7 @@ class FailureMixin:
         # il raddoppio del residuo; qui garantiamo almeno il floor).
         thr = max(1, policy_int(self.policy, "cooldown_retry_max_fail_24h", 10))
         if s.fail_count_24h >= thr:
-            floor_cd = max(1.0, policy_float(self.policy, "chronic_fail_cooldown_sec", 7200))
+            floor_cd = max(1.0, policy_float(self.policy, "chronic_fail_cooldown_sec", 7200, falsy=0))
             new_cd = min(max(new_cd, floor_cd), float(self.policy.max_cooldown_sec))
         new_cd = self._apply_jitter(new_cd, unique)
         self._cooldown[unique] = now + new_cd

@@ -703,3 +703,54 @@ def test_pipeline_histnorm_runs_before_translation():
     assert seen[0]["inputs"] == [
         {"role": "user", "content": "meteo Roma?"},
         {"role": "assistant", "content": "Controllo.", "prefix": True}]
+
+
+# ============================================ prefill falso / nome troncato
+_PLACEHOLDER = {"role": "user", "content": "[contenuto non testuale omesso]"}
+
+
+@pytest.mark.parametrize("tail", [
+    {"role": "user", "content": [{"type": "image_url", "image_url": {
+        "url": "data:image/png;base64,AAAA"}}]},
+    {"role": "user", "content": ""},
+    {"role": "system", "content": "sii breve"},
+    {"role": "assistant", "content": None},
+])
+def test_no_false_prefill_when_last_message_dropped(tail):
+    """L'ultimo messaggio sorgente non produce input (solo immagine, vuoto,
+    `system` in coda): il vecchio assistant NON diventa un prefill (il
+    modello ne continuerebbe il testo); l'ultimo input resta `user`."""
+    msgs = [{"role": "user", "content": "ciao"},
+            {"role": "assistant", "content": "Risposta vecchia"}, tail]
+    body = _conv(msgs)
+    assert body["inputs"][-2:] == [
+        {"role": "assistant", "content": "Risposta vecchia"}, _PLACEHOLDER]
+    assert all("prefix" not in i for i in body["inputs"])
+    # una sola fonte di verita': nessun prefisso da togliere dalla risposta
+    req = _req(msgs)
+    assert P._conv_req_ctx(req, DEP)["prefix"] == ""
+    out = P.conversations_to_chat(_resp([_msg(
+        "Risposta vecchia e poi altro")]), DEP, req)
+    assert out["choices"][0]["message"]["content"] == (
+        "Risposta vecchia e poi altro")
+
+
+def test_real_prefill_unchanged_and_ctx_follows_request():
+    msgs = [{"role": "user", "content": "Count to five."},
+            {"role": "assistant", "content": "ZQX7 one,"}]
+    assert _conv(msgs)["inputs"][-1] == {
+        "role": "assistant", "content": "ZQX7 one,", "prefix": True}
+    assert P._conv_req_ctx(_req(msgs), DEP)["prefix"] == "ZQX7 one,"
+
+
+def test_name_map_truncation_never_ends_with_dot():
+    """Reale: 400 Mistral 3290 se il nome inviato finisce con '.' (il taglio
+    a 250 cadeva su un punto)."""
+    name = "a" * 249 + ".b" + "/x" * 20
+    sent = P._conv_name_map({"tools": [{"type": "function",
+                                        "function": {"name": name}}]})[name]
+    assert len(sent) <= 250 and not sent.endswith(".")
+    assert P._CONV_NAME_OK.fullmatch(sent)
+    dots = "." * 300 + "/"
+    assert P._conv_name_map({"tools": [{"type": "function", "function": {
+        "name": dots}}]})[dots] == "_"

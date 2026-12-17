@@ -195,3 +195,15 @@ def test_skip_after_n_not_applied_on_stale_retry_walk():
     nxt = r._walk_chain(small, small[skip - 1], tried=tried,
                         min_cooldown_age=300, limit=3)
     assert nxt is not None and nxt["unique"] == victim
+
+
+def test_stale_cooldown_retry_sec_zero_wakes_fresh_dim(router):
+    """stale_cooldown_retry_sec=0 e' un valore VALIDO (il parser lo accetta):
+    ogni dim in cooldown e' subito "stantio", non vale il default 300."""
+    router.policy.stale_cooldown_retry_sec = 0
+    b = _dep(router, f"{BASE}-1000k", "K-B")
+    router.mark_failed(b["unique"], seconds=600)              # fresco
+    a = _dep(router, f"{BASE}-1000k", "K-A")
+    nxt = router.fallback_next("test", a, None, "group", ctx=1000)
+    assert nxt["api_key"] == "K-B"
+

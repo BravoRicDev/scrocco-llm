@@ -98,3 +98,33 @@ def test_generate_client_key_is_random_and_prefixed():
     a, b = generate_client_key(), generate_client_key()
     assert a.startswith("sk-") and len(a) > 20
     assert a != b
+
+
+def test_key_comparison_is_constant_time(cfg, monkeypatch):
+    """Master key e client_keys si confrontano con hmac.compare_digest (su
+    bytes: chiavi non ASCII o di lunghezza diversa non sollevano)."""
+    import app.auth as auth_mod
+    seen = []
+    real = auth_mod.hmac.compare_digest
+
+    def _spy(a, b):
+        seen.append((type(a), type(b)))
+        return real(a, b)
+    monkeypatch.setattr(auth_mod.hmac, "compare_digest", _spy)
+    a = AuthManager(cfg, master_key="mk-real",
+                    client_keys_provider=lambda: {"test": "sk-chiave-è"})
+    assert a.authenticate("Bearer mk-real").mode == "master"
+    r = a.authenticate("Bearer sk-chiave-è")
+    assert r.ok and r.profile == "test" and r.mode == "local"
+    assert not a.authenticate("Bearer sk-chiave-é").ok
+    assert not a.authenticate("Bearer mk-rea").ok
+    assert not a.authenticate("Bearer mk-réal").ok
+    assert seen and all(t == (bytes, bytes) for t in seen)
+
+
+def test_key_comparison_tolerates_non_string_client_key(cfg):
+    a = AuthManager(cfg, master_key="mk-real",
+                    client_keys_provider=lambda: {"test": None, "altro": 123})
+    assert not a.authenticate("Bearer sk-qualcosa").ok
+    assert not a.authenticate("Bearer 123").ok
+    assert a.authenticate("Bearer mk-real").mode == "master"

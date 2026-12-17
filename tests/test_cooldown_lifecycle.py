@@ -150,3 +150,31 @@ def test_parsing_knobs():
     assert pol.cooldown_streak_halflife_sec == 60
     assert pol.probe_retire_after == 3
     assert pol.cooldown_jitter_ratio == 0.2
+
+
+# ------------------------------------------------------- purge delle stats
+def test_purge_keeps_stats_of_probe_only_deployment(router):
+    """Un deployment sondato SOLO da autoprobe/wake-sweep (mark_failed senza
+    note_start => last_used=0) non deve perdere i contatori a ogni purge:
+    altrimenti fail_count_24h/probe_fail_streak non crescono mai."""
+    u = _dep(router, "K-A")["unique"]
+    for _ in range(3):
+        router.mark_failed_double_residual(u, reason="wake_probe", status=500)
+        router.purge_expired()
+    s = router.stats_for(u)
+    assert s.last_used == 0
+    assert s.fail_count_24h == 3 and s.probe_fail_streak == 3
+
+
+def test_purge_keeps_inflight_and_drops_really_stale(router):
+    a = _dep(router, "K-A")["unique"]
+    b = _dep(router, "K-B")["unique"]
+    old = time.time() - 3 * 86400
+    sa = router.stats_for(a)
+    sa.last_used = sa.last_fail_ts = sa.last_success_ts = old
+    sa.inflight = 1
+    sb = router.stats_for(b)
+    sb.last_used = sb.last_fail_ts = sb.last_success_ts = old
+    router.purge_expired()
+    assert a in router._stats                       # richiesta in volo
+    assert b not in router._stats                   # davvero vecchio: via

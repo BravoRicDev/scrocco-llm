@@ -13,6 +13,7 @@ import logging
 import time
 
 from ..config import ORDER_LAST
+from ..policy import policy_int
 from ..suppressed import report_suppressed
 from ..opencode_gate import (dep_usable as _dep_usable,
                              is_opencode_zen_dep,
@@ -41,8 +42,8 @@ class CanaryMixin:
             return 0
         try:
             frac = float(getattr(qcp, "stream_hedge_ttft_frac", 0.6) or 0.6)
-            lo = int(getattr(qcp, "stream_hedge_min_ms", 800) or 800)
-            hi = int(getattr(qcp, "stream_hedge_max_ms", 2500) or 2500)
+            lo = policy_int(qcp, "stream_hedge_min_ms", 800, falsy=0)
+            hi = policy_int(qcp, "stream_hedge_max_ms", 2500, falsy=0)
         except (TypeError, ValueError):
             frac, lo, hi = 0.6, 800, 2500
         if hi < lo:
