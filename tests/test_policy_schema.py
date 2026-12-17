@@ -19,7 +19,7 @@ from app.policy import (
 )
 
 REPO = Path(__file__).resolve().parents[1]
-EXPECTED_SCHEMA_COUNT = 408
+EXPECTED_SCHEMA_COUNT = 411
 
 
 def _by_path() -> dict:

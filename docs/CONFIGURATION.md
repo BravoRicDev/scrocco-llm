@@ -182,6 +182,11 @@ Every field is optional; defaults live in `app/policy.py`. Groups:
   `model_preference`, latenza EMA). Serve a distribuire uniformemente il RPM su
   chiavi gemelle dello stesso modello (es. 5 chiavi groq whisper) evitando
   cooldown e latenza inutili. Non tocca `-C-go`/`-C-fallback` né il mondo testo.
+- **Limiti del body**: blocco `limits.*` — `max_body_bytes` (JSON/LLM, default
+  64 MiB), `max_upload_bytes` (multipart, `/v1/audio/*`, `/v1/images/edits`,
+  default 256 MiB), `max_admin_body_bytes` (`/admin/*`, default 32 MiB); `0` =
+  nessun tetto. Applicati prima di ogni lettura del body (`app/earlyauth.py`):
+  oltre il tetto `413` con `code: request_too_large`.
 - **Other**: `estimate_divisor`, adaptive tuning, `provider_models_ttl`,
   `strip_client_fields` (denylist di campi client-only non standard rimossi dal
   body prima dell'invio, default `["fallback_models"]`),

@@ -357,6 +357,10 @@ YAML_PATHS: dict[str, str] = {
     "cap_fair_share_enabled": "cap_fair_share.enabled",
     "cap_fair_share_caps": "cap_fair_share.caps",
     "cap_fair_share_window_sec": "cap_fair_share.window_sec",
+    # --- limits.* ---
+    "limits_max_body_bytes": "limits.max_body_bytes",
+    "limits_max_upload_bytes": "limits.max_upload_bytes",
+    "limits_max_admin_body_bytes": "limits.max_admin_body_bytes",
 }
 
 # Campi leggibili SIA in cima al file (chiave piatta) SIA nel blocco annidato.
@@ -815,6 +819,12 @@ class Policy:
     admission_max_inflight: int = 128
     admission_max_streams: int = 48
     admission_queue_timeout_sec: float = 60.0
+    # Tetti alla dimensione del body (app/earlyauth.py, blocco `limits.*`):
+    # 413 request_too_large senza leggere oltre il tetto. JSON/LLM, upload
+    # (multipart, /v1/audio/*, /v1/images/edits) e /admin/*. 0 = nessun tetto.
+    limits_max_body_bytes: int = 64 * 1024 * 1024
+    limits_max_upload_bytes: int = 256 * 1024 * 1024
+    limits_max_admin_body_bytes: int = 32 * 1024 * 1024
     playground_timeout_sec: float = 90.0
     playground_max_attempts: int = 128
     # Durate dei cooldown "di categoria" (prima hardcoded in forwarder.py).
@@ -1950,6 +1960,16 @@ def _parse_probes_and_upstream_limits(p: Policy, raw: dict[str, Any]) -> None:
     _set_int(p, raw, "admission_max_inflight", minimum=0)
     _set_int(p, raw, "admission_max_streams", minimum=0)
     _set_nonneg_float(p, raw, "admission_queue_timeout_sec", "admission_queue_timeout_sec deve essere un numero >= 0")
+    _lim = raw.get("limits")
+    if _lim is not None:
+        if not isinstance(_lim, dict):
+            raise ValueError("limits deve essere una mappa")
+        for _name in ("max_body_bytes", "max_upload_bytes", "max_admin_body_bytes"):
+            if _name in _lim:
+                _v = _lim[_name]
+                if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+                    raise ValueError(f"limits.{_name} deve essere int >= 0")
+                setattr(p, f"limits_{_name}", int(_v))
     _set_int(p, raw, "playground_max_attempts", minimum=1)
     for _name in ("probe_timeout_sec", "playground_timeout_sec"):
         _v = raw.get(_name)

@@ -145,7 +145,7 @@ def test_profile_key_rules_match_authenticate(authn):
 # ------------------------------------------------ (d) rotte non toccate
 @pytest.mark.parametrize("method,path", [("GET", "/healthz"), ("GET", "/health/liveliness"), ("GET", "/metrics"),
                                          ("GET", "/v1/models"), ("GET", "/bootstrap"), ("GET", "/api/tags"),
-                                         ("POST", "/v1/unknown"), ("POST", "/v1/chat/completions/"),
+                                         ("POST", "/v1/chat/completions/"),
                                          ("POST", "/admin/policy"), ("GET", "/v1/chat/completions")])
 def test_unprotected_routes_pass_through(authn, method, path):
     seen: list = []

@@ -4,7 +4,7 @@
 con `import app.main as M` solo per costruire un 401/403: una dipendenza dal
 modulo radice che non serviva.
 
-[EN] Shared OpenAI-style 400/401/403 error responses.
+[EN] Shared OpenAI-style 400/401/403/413 error responses.
 """
 from __future__ import annotations
 
@@ -28,6 +28,15 @@ def forbidden(model: str, profile: str | None) -> JSONResponse:
                 "code": "403",
             }
         },
+    )
+
+
+def request_too_large(limit: int) -> JSONResponse:
+    """413 per un body oltre il tetto di policy `limits.*` (app/earlyauth.py)."""
+    return JSONResponse(
+        status_code=413,
+        content={"error": {"message": f"request body too large (limit {limit} bytes)",
+                           "type": "invalid_request_error", "param": None, "code": "request_too_large"}},
     )
 
 

@@ -1020,3 +1020,12 @@ debug:
   sniff:
     enabled: false          # true per attivare lo sniff
     retention_hours: 24     # file orari tenuti (default 24 = ultime 24h)
+
+# LIMITI DEL BODY — tetto alla dimensione del body delle richieste, applicato
+# prima di ogni lettura (app/earlyauth.py): Content-Length oltre il tetto ->
+# 413 request_too_large subito; body chunked -> lettura interrotta appena
+# superato il tetto. Hot reload. 0 = nessun tetto.
+limits:
+  max_body_bytes: 67108864         # 64 MiB: JSON/LLM (immagini base64, storie lunghe)
+  max_upload_bytes: 268435456      # 256 MiB: multipart, /v1/audio/*, /v1/images/edits
+  max_admin_body_bytes: 33554432   # 32 MiB: /admin/* (PUT /admin/csv, bulk)

@@ -103,7 +103,7 @@ def run_worker(host: str, port: int) -> None:
     from .earlyauth import EarlyAuthMiddleware
     from .main import app
 
-    # chiave verificata prima che AffinityProxy legga il body
+    # chiave/404/master admin/tetto del body prima che AffinityProxy legga il body
     public.app = EarlyAuthMiddleware(AffinityProxy(app))
     internal = uvicorn.Config(
         InternalEntry(app), uds=cluster.worker_socket(cluster.index()), lifespan="off",

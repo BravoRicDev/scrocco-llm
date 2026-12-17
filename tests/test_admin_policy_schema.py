@@ -56,8 +56,8 @@ def test_schema_endpoint(client):
     assert r.status_code == 200, r.text
     j = r.json()
     # Deve combaciare con EXPECTED_SCHEMA_COUNT in tests/test_policy_schema.py
-    # (408 = 405 + i 3 campi effort_super_*).
-    assert j["count"] == 408
+    # (408 = 405 + i 3 campi effort_super_*; 411 = + i 3 limits.*).
+    assert j["count"] == 411
     assert "warm_pool" in j["yaml_keys"]
     assert any(f["yaml_path"] == "warm_pool.refill_enabled" for f in j["fields"])
 
