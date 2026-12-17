@@ -19,6 +19,7 @@ Non copre: audio, video, generazione immagini (che restano endpoint dedicati).
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import time
 from typing import Any, AsyncIterator
@@ -41,6 +42,26 @@ def normalize_style(value: Any) -> str:
 
 def style_of(dep: dict) -> str:
     return normalize_style(dep.get("api_style"))
+
+
+# Flag per-richiesta: il payload del client contiene `tools` non vuoto. Lo
+# stile CONVERSATIONS non inoltra i tools (body a whitelist): Mistral
+# risponderebbe in prosa e il turno agentico si chiuderebbe senza tool call.
+# Il deployment va quindi escluso A MONTE dalla selezione (router
+# `_gemini_blocked`), come una capability mancante: niente tentativi ne'
+# cooldown. ContextVar: isolata per-task, una richiesta non "sporca" le altre.
+_req_tools: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "nx_req_tools", default=False)
+
+
+def set_request_tools(flag: bool) -> contextvars.Token:
+    """Segna la richiesta corrente come 'contiene tools'."""
+    return _req_tools.set(bool(flag))
+
+
+def conversations_tools_blocked(dep: dict) -> bool:
+    """True se la richiesta corrente ha tools e il deployment e' conversations."""
+    return _req_tools.get() and style_of(dep) == CONVERSATIONS
 
 
 # --------------------------------------------------------------------------- io
@@ -610,7 +631,8 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
     """OpenAI Chat Completions -> Mistral Conversations (/conversations).
 
     WHITELIST: il body contiene SOLO model, inputs, instructions (se c'e'
-    almeno un system/developer) e stream. Mistral rifiuta con 422
+    almeno un system/developer), stream e store (sempre False: Mistral di
+    default salva ogni conversazione lato server). Mistral rifiuta con 422
     `extra_forbidden` ogni altro campo (temperature, max_tokens, top_p, stop,
     stream_options, tools, response_format, ...): non vengono inoltrati e
     `max_tokens` del client e' ignorato (nessun troncamento lato gateway).
@@ -661,6 +683,7 @@ def chat_to_conversations(body: dict, dep: dict) -> dict:
     if instructions:
         out["instructions"] = "\n\n".join(instructions)
     out["stream"] = bool(body.get("stream"))
+    out["store"] = False
     return out
 
 

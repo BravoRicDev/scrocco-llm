@@ -56,6 +56,7 @@ from .opencode_gate import (
     zen_first_request,
 )
 from .thought_sig import is_gemini_deployment, should_avoid_gemini
+from .protocols import conversations_tools_blocked
 from .session_ctx import current_session, set_current_session  # noqa: F401 - ri-esportato
 from .routing.warm import WarmMixin
 from .routing.sessions import SessionMixin
@@ -3956,8 +3957,12 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         Gemini va escluso A MONTE dalla selezione, come una capability mancante:
         non compare tra i candidati (niente tentativi finti). Se la richiesta e'
         'buona' (should_avoid_gemini() False) Gemini resta eleggibile e riceve
-        normalmente il suo model_preference."""
-        return should_avoid_gemini() and is_gemini_deployment(dep)
+        normalmente il suo model_preference.
+        Stessa esclusione per i deployment api_style 'conversations' quando la
+        richiesta ha `tools` (non inoltrabili: risposta in prosa senza tool
+        call): saltati senza tentativi ne' cooldown."""
+        return ((should_avoid_gemini() and is_gemini_deployment(dep))
+                or conversations_tools_blocked(dep))
 
     # ------------------------------------------- budget guard predittivo
     def _virtually_saturated(self, dep: dict, safety: float, count_inflight: bool) -> bool:

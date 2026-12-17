@@ -123,8 +123,15 @@ def test_request_whitelist_drops_unsupported_fields():
             "reasoning_effort": "high", "user": "u", "seed": 1,
             "messages": [{"role": "user", "content": "q"}]}
     out = P.chat_to_conversations(body, DEP)
-    assert set(out) == {"model", "inputs", "stream"}
+    assert set(out) == {"model", "inputs", "stream", "store"}
     assert out["stream"] is True
+
+
+def test_request_store_false():
+    """Privacy: Mistral salva di default ogni conversazione -> store False."""
+    body = P.chat_to_conversations(
+        {"messages": [{"role": "user", "content": "q"}]}, DEP)
+    assert body["store"] is False
 
 
 def test_request_multiturn_blocks_and_consecutive_roles():
@@ -314,12 +321,14 @@ def test_forwarder_nonstream_e2e():
     assert auth == "Bearer K1"
     # call_with_fallback sostituisce il PRIMO system con quello d'identita'
     # (comportamento comune a tutti gli stili): il developer resta in coda.
-    assert set(body) == {"model", "inputs", "instructions", "stream"}
+    assert set(body) == {"model", "inputs", "instructions", "stream",
+                         "store"}
     assert body["model"] == "mistral-medium-latest"
     assert body["inputs"] == [{"role": "user", "content": "ciao"}]
     assert body["instructions"].startswith("You are mistral-medium-latest.")
     assert body["instructions"].endswith("\n\nIn italiano.")
     assert body["stream"] is False
+    assert body["store"] is False
 
 
 @pytest.mark.parametrize("status", [429, 402])
@@ -377,7 +386,7 @@ def test_forwarder_stream_e2e():
     assert seen[0] == {"model": "mistral-medium-latest",
                        "inputs": [{"role": "user", "content": "ciao"}],
                        "instructions": "Breve.\n\nIn italiano.",
-                       "stream": True}
+                       "stream": True, "store": False}
     evs = _events(out)
     text = "".join(e["choices"][0]["delta"].get("content") or ""
                    for e in evs if e.get("choices"))
@@ -439,3 +448,76 @@ def test_stream_error_event_rotates_in_chat_stream(monkeypatch):
         for k in list(gw_state.router._cooldown):
             if k not in cooldown_before:
                 gw_state.router._cooldown.pop(k, None)
+
+
+# ------------------------------------------- tools -> conversations escluso
+_TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+
+
+def _with_tools(flag):
+    """Contesto per-richiesta come in chat_completions: tools nel payload."""
+    return P.set_request_tools(flag)
+
+
+def test_tools_request_skips_conversations_in_selection():
+    router, mis, good = _mk_router()
+    grp = mis["group"]
+    chain = [mis["unique"], good["unique"]]
+    tok = _with_tools(True)
+    try:
+        assert P.conversations_tools_blocked(mis)
+        assert not P.conversations_tools_blocked(good)
+        assert router._walk_chain(chain, None)["unique"] == good["unique"]
+        for _ in range(20):
+            assert router.pick_deployment(grp)["unique"] == good["unique"]
+        # escluso A MONTE: nessun cooldown/penalita' sul deployment
+        assert not router.is_cooled_down(mis["unique"])
+        assert router.stats_for(mis["unique"]).fail_count_24h == 0
+        # catena di soli conversations -> nessun candidato (catena esaurita)
+        assert router._walk_chain([mis["unique"]], None) is None
+    finally:
+        P._req_tools.reset(tok)
+    # senza tools: comportamento invariato (conversations eleggibile)
+    assert not P.conversations_tools_blocked(mis)
+    assert router._walk_chain(chain, None)["unique"] == mis["unique"]
+
+
+@pytest.mark.parametrize("tools", [True, False])
+def test_forwarder_fallback_with_tools_never_calls_conversations(tools):
+    """Catena [chat, conversations]: il primo fallisce; il fallback passa dai
+    filtri reali del router (`_walk_chain`). Con tools il conversations NON
+    viene chiamato (catena esaurita, errore come gli altri casi), senza tools
+    riceve il fallback come prima."""
+    router, mis, good = _mk_router()
+    hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "api.mistral.ai":
+            return httpx.Response(200, json=CONV_RESP)
+        return httpx.Response(500, json={"error": {"message": "boom"}})
+
+    async def _run():
+        fwd = Forwarder(client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)))
+        router.fallback_next = lambda *a, **k: router._walk_chain(
+            [mis["unique"]], None, tried=k.get("tried"))
+        payload = dict(_PAYLOAD)
+        if tools:
+            payload["tools"] = _TOOLS
+        return await fwd.call_with_fallback(router, "test", good, payload)
+
+    tok = _with_tools(tools)
+    try:
+        if tools:
+            from app.forwarder import UpstreamError
+            with pytest.raises(UpstreamError):
+                asyncio.run(_run())
+            assert "api.mistral.ai" not in hosts
+            assert not router.is_cooled_down(mis["unique"])
+        else:
+            data, used = asyncio.run(_run())
+            assert used["unique"] == mis["unique"]
+            assert hosts[-1] == "api.mistral.ai"
+    finally:
+        P._req_tools.reset(tok)
