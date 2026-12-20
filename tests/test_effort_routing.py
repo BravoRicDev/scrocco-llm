@@ -343,6 +343,23 @@ def test_client_temperature_wins_over_override():
         assert body["temperature"] == 0.9
 
 
+def test_temperature_override_skipped_for_incompatible_host():
+    from app import forwarder
+    prev = forwarder.EFFORT_INCOMPATIBLE_HOSTS
+    forwarder.set_effort_incompatible_hosts(["api.anthropic.com"])
+    try:
+        with effort_ctx("high", temp_enabled=True, temp_overrides={"high": 0.2}):
+            body = {"model": "m"}
+            apply_effort_policy(
+                body, _dep(capable=False, base="https://api.anthropic.com/v1"))
+            assert "temperature" not in body
+            body = {"model": "m"}
+            apply_effort_policy(body, _dep(capable=False))
+            assert body["temperature"] == 0.2
+    finally:
+        forwarder.set_effort_incompatible_hosts(prev)
+
+
 # ------------------------------------------------------------- config parse
 
 

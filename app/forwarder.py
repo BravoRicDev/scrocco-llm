@@ -198,7 +198,8 @@ def apply_effort_policy(body: dict, dep: dict) -> dict:
     else:
         body.pop("reasoning_effort", None)
     enabled, overrides = get_temperature_config()
-    if enabled and "temperature" not in body and effort in overrides:
+    if (enabled and not incompatible and "temperature" not in body
+            and effort in overrides):
         try:
             body["temperature"] = float(overrides[effort])
         except (TypeError, ValueError):
