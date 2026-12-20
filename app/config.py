@@ -111,6 +111,10 @@ CONTENT_STRING_HEADER = "content_string"
 # (Gemini generateContent), "conversations" (Mistral /conversations).
 # scrocco-llm traduce da/verso Chat Completions.
 API_STYLE_HEADER = "api_style"
+# anthropic-workspace-id: obbligatorio per le API key Anthropic "user"
+# (sk-ant-usr-...) non vincolate a un workspace. Opzionale nel CSV: se
+# valorizzato, apply_auth lo invia come header `anthropic-workspace-id`.
+WORKSPACE_ID_HEADER = "workspace_id"
 
 # Colonna `alias`: etichette multiple (separate da virgola) che rendono la riga
 # richiamabile per nome. A differenza del `modello`, un alias puo' unire righe
@@ -433,6 +437,7 @@ def _classify(row: dict[str, str], today: date) -> dict[str, Any]:
         "no_thinking": no_thinking,
         "content_string": content_string,
         "api_style": api_style,
+        "workspace_id": (row.get(WORKSPACE_ID_HEADER) or "").strip(),
         "aliases": parse_alias(row.get(ALIAS_HEADER)),
         # come l'upstream espone i modelli immagine (chat/images/both):
         # pilota l'adattamento bidirezionale client<->provider.
@@ -596,7 +601,7 @@ _STANDARD_COLS = frozenset({
     "max_input", "priority", "caps", "effort_capable", "intelligence_score",
     "model_preference", "media_defer", "order", "enabled",
     "hold_until_finish", "api_style", "thinking_replay",
-    "strip_reasoning", "no_thinking", "content_string",
+    "strip_reasoning", "no_thinking", "content_string", "workspace_id",
 })
 
 
@@ -972,6 +977,7 @@ class GatewayConfig:
                     "order": int(meta.get("order", ORDER_LAST)),
                     "family": canonical_family(model_final),
                     "api_style": normalize_style(meta.get("api_style")),
+                    "workspace_id": meta.get("workspace_id") or "",
                     # 'chat' | 'images' | 'both': come questo deployment
                     # espone i modelli immagine. Guida l'adattamento
                     # bidirezionale (chat<->/images/*) nei due endpoint.

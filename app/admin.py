@@ -276,6 +276,8 @@ async def create_deployment(request: Request):
             header = csv_store.ensure_enabled_column(header)
         if "image_via" in payload:
             header = csv_store.ensure_image_via_column(header)
+        if "workspace_id" in payload:
+            header = csv_store.ensure_workspace_column(header)
         row = {h: "" for h in header}
         csv_store.apply_payload(row, payload, prefix)
         csv_store.write_endpoint(row, header, payload["endpoint"])
@@ -318,6 +320,8 @@ async def update_deployment(row_hash: str, request: Request):
             header = csv_store.ensure_enabled_column(header)
         if "image_via" in payload:
             header = csv_store.ensure_image_via_column(header)
+        if "workspace_id" in payload:
+            header = csv_store.ensure_workspace_column(header)
         new_profile = csv_store.apply_payload(row, payload, prefix, old_profile)
         header = csv_store.ensure_profile_column(header, new_profile, prefix)
         if "endpoint" in payload:
@@ -391,6 +395,8 @@ async def bulk_deployments(request: Request):
                     header = csv_store.ensure_enabled_column(header)
                 if "image_via" in data_op:
                     header = csv_store.ensure_image_via_column(header)
+                if "workspace_id" in data_op:
+                    header = csv_store.ensure_workspace_column(header)
                 if action == "create":
                     _required_create(data_op)
                     prof = str(data_op["profile"]).strip()

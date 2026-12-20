@@ -90,6 +90,9 @@ def apply_auth(dep: dict, headers: dict[str, str]) -> dict[str, str]:
         out.pop("Authorization", None)
         out["x-api-key"] = key
         out.setdefault("anthropic-version", "2023-06-01")
+        ws = (dep.get("workspace_id") or "").strip()
+        if ws:
+            out.setdefault("anthropic-workspace-id", ws)
     elif style == GOOGLE:
         out.pop("Authorization", None)
         out["x-goog-api-key"] = key

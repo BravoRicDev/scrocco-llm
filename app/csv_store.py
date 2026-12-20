@@ -34,6 +34,7 @@ from .config import (ENDPOINT_HEADERS, MODEL_HEADER, PROVIDER_HEADER,
                      MODEL_PREFERENCE_HEADER, ORDER_HEADER,
                       HOLD_UNTIL_HEADER, API_STYLE_HEADER, ALIAS_HEADER,
                       IMAGE_VIA_HEADER, IMAGE_VIA_VALUES,
+                      WORKSPACE_ID_HEADER,
                       GatewayConfig)
 from .protocols import VALID_STYLES
 
@@ -67,6 +68,7 @@ PAYLOAD_FIELDS = {
     "api_style": API_STYLE_HEADER,
     "alias": ALIAS_HEADER,
     "image_via": IMAGE_VIA_HEADER,
+    "workspace_id": WORKSPACE_ID_HEADER,
 }
 
 # token ammessi nella colonna caps (speculare a ROUTING_CAPS + text)
@@ -255,6 +257,14 @@ def ensure_enabled_column(header: list[str]) -> list[str]:
     quando il payload contiene 'enabled'."""
     if ENABLED_HEADER not in header:
         header.append(ENABLED_HEADER)
+    return header
+
+
+def ensure_workspace_column(header: list[str]) -> list[str]:
+    """Garantisce la colonna 'workspace_id' (header Anthropic per chiavi
+    user non vincolate a un workspace)."""
+    if WORKSPACE_ID_HEADER not in header:
+        header.append(WORKSPACE_ID_HEADER)
     return header
 
 
