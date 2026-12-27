@@ -381,6 +381,13 @@ def test_e2e_catena_non_troncata_dai_marker_chat(monkeypatch, tmp_path):
             return (429, "rate limited")
 
         fwd = _fun(monkeypatch, m, native=native, chat=chat)
+        # Il primo pick fra pari merito e' casuale e la catena cap riprende
+        # DOPO il fallito (senza wrap): per contare tutti e 20 i primari si
+        # parte dal primo. (Prima il test passava solo perche' le statistiche
+        # dei test precedenti restavano attaccate allo stesso unique
+        # posizionale `__0`; con gli unique stabili non c'e' piu' aliasing.)
+        import app.router as _rmod
+        monkeypatch.setattr(_rmod.random, "choices", lambda pop, weights=None, k=1: [pop[0]])
         r = c.post("/v1/images/generations", headers=MK,
                    json={"model": "scrocco-llm-test", "prompt": "x"})
         assert r.status_code == 200, r.text

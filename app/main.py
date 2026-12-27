@@ -191,6 +191,7 @@ async def lifespan(_app: FastAPI):
     # In development (default) e' un no-op.
     gw_state.authn.enforce_startup()
     log.info("[start] env=%s production=%s", gateway_env(), gw_state.authn.production)
+    _migrate_keyhealth_uniques()  # unique posizionali -> id stabili
     _load_adaptive_stats()  # F4: ripristino EMA/cooldown
     _load_cooldowns()  # cooldown NON scaduti (since/full)
     _load_routing_state()  # warm-start: holder/sticky/warm/pin/frontiere
@@ -374,6 +375,7 @@ from .runtime_persistence import (  # noqa: E402
     _maybe_save_all,
     _maybe_save_cooldowns,
     _maybe_save_thought_sigs,
+    _migrate_keyhealth_uniques,
     _nightly_scheduler,
     _watcher,
 )

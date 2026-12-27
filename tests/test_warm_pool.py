@@ -92,9 +92,12 @@ def test_warm_pool_excludes_cooled(router):
 
 def test_warm_pool_excludes_other_session_takeover(router):
     """`a` resta in _session_deps di S-A ma l'ultima sessione e' S-B: non e'
-    piu' un caldo di S-A e va escluso."""
+    piu' un caldo di S-A e va escluso. (S-A ferma: una proprietaria ATTIVA
+    con la cache calda su `a` non viene usurpata, vedi
+    test_cache_stable_routing.)"""
     a = _u(router, GROUP, "K-A")
     router.note_session_success("S-A", a)
+    router._cache_ok()["S-A"] = (a, time.time() - 600)
     router.note_session_success("S-B", a)
     assert a in router._session_deps.get("S-A", set())
     assert router._warm_pool("S-A", _allowed(router)) == []
