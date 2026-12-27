@@ -37,7 +37,7 @@ from .atomic_store import freeze_json as _freeze_json
 from .atomic_store import load_json as _load_json
 from .atomic_store import save_json_text as _save_json_text
 from .caution import background_cautious_enabled
-from .config import csv_mtime_ns, maybe_reload
+from .config import csv_mtime_ns, maybe_reload, remap_legacy_uniques
 from .forwarder import (
     apply_cooldown_policy,
     set_adaptive_timeout,
@@ -315,6 +315,22 @@ async def _forward_coalesced(policy_obj, payload: dict, extra_key: str, factory)
     return copy.deepcopy(res)
 
 
+def _legacy_remap(data):
+    """Stato salvato PRIMA degli id stabili (unique posizionali): rinomina le
+    voci sul nuovo unique della stessa riga. No-op sui file gia' migrati."""
+    return remap_legacy_uniques(data, getattr(gw_state.config, "legacy_uniques", None) or {})
+
+
+def _migrate_keyhealth_uniques() -> None:
+    """Come sopra per l'evidenza salute chiavi (retired/dead per unique)."""
+    try:
+        kh = gw_state.KEYHEALTH
+        if kh is not None and isinstance(getattr(kh, "data", None), dict):
+            kh.data = _legacy_remap(kh.data)
+    except Exception as exc:  # mai bloccare lo startup
+        log.warning("[keyhealth] migrazione unique fallita (%s)", exc)
+
+
 def _load_adaptive_stats() -> None:
     """All'avvio: ripristina EMA/last_used/cooldown dal file (F4)."""
 
@@ -323,7 +339,7 @@ def _load_adaptive_stats() -> None:
     try:
         data = _load_json(gw_state._stats_file, dict)
         if data:
-            gw_state.router.load_stats(data)
+            gw_state.router.load_stats(_legacy_remap(data))
             log.info("[stats] ripristinate da %s (%d deployment tracciati)", gw_state._stats_file.name, len(gw_state.router._stats))
     except Exception as exc:  # mai bloccare lo startup
         log.warning("[stats] load fallito (%s): riparto pulito", exc)
@@ -438,7 +454,7 @@ def _load_cooldowns() -> None:
     try:
         data = _load_json(gw_state._cooldown_file, dict)
         if data:
-            n = gw_state.router.load_cooldowns(data)
+            n = gw_state.router.load_cooldowns(_legacy_remap(data))
             log.info("[cooldown] ripristinati %d cooldown da %s", n, gw_state._cooldown_file.name)
     except Exception as exc:  # mai bloccare lo startup
         log.warning("[cooldown] load fallito (%s): riparto pulito", exc)
@@ -482,7 +498,7 @@ def _load_routing_state() -> None:
     try:
         data = _load_json(_own_or_shared(gw_state._routing_file), dict)
         if data:
-            rep = gw_state.router.load_routing_state(data)
+            rep = gw_state.router.load_routing_state(_legacy_remap(data))
             if any(rep.values()):
                 log.info("[warmstart] ripristinato %s", rep)
     except Exception as exc:  # mai bloccare lo startup

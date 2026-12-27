@@ -75,8 +75,9 @@ def test_status_masks_keys_and_never_probes(client):
 
     class _S:
         fail_streak = 5
-    gw_state.router._cooldown["scrocco-llm-test-32k__m-a__0"] = _t.time() + 999
-    monkey_stats = {"scrocco-llm-test-32k__m-a__0": _S()}
+    _uq = gw_state.config.groups["scrocco-llm-test-32k"][0]["unique"]
+    gw_state.router._cooldown[_uq] = _t.time() + 999
+    monkey_stats = {_uq: _S()}
     monkey_orig = gw_state.router.stats_for
     gw_state.router.stats_for = lambda u: monkey_stats.get(u, monkey_orig(u))
     try:

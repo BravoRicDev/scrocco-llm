@@ -322,10 +322,10 @@ def test_bus_fans_out_to_others_and_reports_down(tmp_path):
 
 # ------------------------------------------------------ config condivisa --
 def test_uniques_are_a_function_of_the_csv_content(tmp_path):
-    """Gli unique (`gruppo__modello__<indice>`) nascono da un mescolamento
-    che dipende SOLO dal contenuto del CSV: ogni worker e ogni riavvio
-    ottengono la stessa mappa unique -> chiave, qualunque sia lo stato del
-    loro `random`. Un CSV diverso rimescola."""
+    """L'ordine dei deployment nasce da un mescolamento che dipende SOLO dal
+    contenuto del CSV: ogni worker e ogni riavvio ottengono la stessa mappa
+    unique -> chiave, qualunque sia lo stato del loro `random`. Un CSV
+    diverso rimescola l'ordine, non gli unique (id stabili)."""
     import random
 
     rows = "".join(f"r{i},model-a,groq,https://a.test/v1,free,32,32000,5,K-{i},\n" for i in range(12))
@@ -341,10 +341,13 @@ def test_uniques_are_a_function_of_the_csv_content(tmp_path):
     random.seed(99)
     assert mapping() == first
     def order(m: dict) -> list:
-        return [k for _u, k in sorted(m.items(), key=lambda kv: int(kv[0].rsplit("__", 1)[1])) if k != "K-99"]
+        return [k for _u, k in m.items() if k != "K-99"]
 
     path.write_text(CSV.splitlines()[0] + "\n" + rows + "r99,model-a,groq,https://a.test/v1,free,32,32000,5,K-99,\n")
-    assert order(mapping()) != order(first)       # CSV cambiato: si rimescola
+    second = mapping()
+    assert order(second) != order(first)          # CSV cambiato: si rimescola
+    # ...ma gli unique sono id stabili: stessa riga -> stesso unique -> stessa chiave
+    assert {u: k for u, k in second.items() if k != "K-99"} == first
 
 
 def test_per_worker_state_files_start_from_the_single_process_file(tmp_path, monkeypatch):

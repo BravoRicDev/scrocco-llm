@@ -220,7 +220,7 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         self._ctx_frontier: dict[str, tuple[int, float]] = {}
         # AUDIT PREFISSO (F4): session -> (h_body, h_sys, ts). L'impronta del
         # prefisso [1:frontier] dice PERCHE' la cache upstream si e' spenta.
-        self._prefix_fp: dict[str, tuple[str, str, float]] = {}
+        self._prefix_fp: dict[str, tuple[bytes, str, float]] = {}
         # SOFT-PER-CHIAVE (F6/F7): tag sha(api_key)[:12] -> snapshot header
         # (ts, remaining) e blocco 429 (until_ts). Skip a pick, ZERO cooldown
         # e ZERO strike: la twin deployment sulla stessa chiave non e'
@@ -5392,6 +5392,88 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
             report_suppressed("router._in_use_deps.inflight")
         return out
 
+    def _growth_keep_dep(
+        self,
+        group_name: str,
+        need: frozenset[str] | None,
+        ctx: int | None,
+        session_id: str | None,
+        out_tokens: int | None,
+    ) -> dict | None:
+        """CRESCITA DEL CONTESTO cache-preserving. Il contesto e' cresciuto e
+        la richiesta e' salita a un gruppo dim PIU' GRANDE di quello dove la
+        sessione ha la cache calda (detentore/sticky): finche' la finestra di
+        QUEL modello basta (`_cap_fits` + budget di output) la sessione resta
+        li'; quando non basta piu' si prova lo STESSO modello+chiave nel
+        gruppo richiesto. None = nessun aggancio (pick normale).
+        Solo routing automatico, bucket free-dims; spegnibile con la policy
+        `ctx_growth_keep_dep: false`."""
+        if (
+            not session_id
+            or ctx is None
+            or not self.policy.deployment_sticky
+            or not getattr(self.policy, "ctx_growth_keep_dep", True)
+            or opencode_cautious_request()
+        ):
+            return None
+        _dim = self._dim_k(group_name)
+        if _dim <= 0 or self.config.group_caps.get(group_name) is not None or self._is_renewal_bucket(group_name):
+            return None
+
+        def _alive(d: dict) -> bool:
+            u = d["unique"]
+            return not (
+                self.is_cooled_down(u)
+                or self.is_retired(u)
+                or self.is_draining(u)
+                or self._endpoint_quarantined(d)
+                or self._gemini_blocked(d)
+                or self.other_session_recent(u)
+                or self._is_demoted_dep(u, session_id, ctx, allow_slow=self._warm_allow_slow())
+                or not _dep_usable(d)
+                or (need is not None and not self._dep_supports(d, need))
+            )
+
+        def _fits(d: dict) -> bool:
+            return self._cap_fits(d, ctx) and (
+                out_tokens is None or out_tokens <= 0 or self.dep_deliverable(d, need, ctx, out_tokens)
+            )
+
+        _pname = self._group_profile(group_name)
+        _seen: set[str] = set()
+        for u in (self.session_holder(session_id), self.dep_cap_sticky_get(session_id, need), self.dep_sticky_get(session_id)):
+            if not u or u in _seen:
+                continue
+            _seen.add(u)
+            sd = self.config.deployment_by_unique(u)
+            if sd is None:
+                continue
+            g = sd.get("group") or ""
+            if (
+                self.config.group_caps.get(g) is not None
+                or self._is_renewal_bucket(g)
+                or not 0 < self._dim_k(g) < _dim
+                or self._group_profile(g) != _pname
+                or not _alive(sd)
+            ):
+                continue
+            if _fits(sd):
+                log.info("[dep-sticky] %s: contesto cresciuto (%s -> %s, ctx≈%s) ma %s regge ancora: resto (cache calda)",
+                         session_id, g, group_name, ctx or "?", u)
+                return sd
+            for tw in self.config.groups.get(group_name, []):
+                if (
+                    tw.get("model") == sd.get("model")
+                    and tw.get("api_base") == sd.get("api_base")
+                    and tw.get("api_key") == sd.get("api_key")
+                    and _alive(tw)
+                    and _fits(tw)
+                ):
+                    log.info("[dep-sticky] %s: contesto cresciuto oltre %s: stesso modello+chiave in %s -> %s",
+                             session_id, u, group_name, tw["unique"])
+                    return tw
+        return None
+
     def initial_pick(
         self,
         profile: str | None,
@@ -5403,6 +5485,7 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         prefer_holder: bool = False,
         prefer_fast: bool = False,
         out_tokens: int | None = None,
+        ctx_growth: bool = False,
     ) -> dict | None:
         """Prima selezione dentro un gruppo; nessun candidato vivo ->
         cammina la catena DEL MONDO del gruppo (cap-chain per -C, testo
@@ -5419,6 +5502,17 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         questa sessione, vivi e compatibili ctx/need). Vale anche per le
         richieste esplicite su un -Nk; NON per -go/-fallback (escalation
         deliberata: warm=False lì)."""
+        # --- CRESCITA DEL CONTESTO: prima di tutto, resta dove c'e' la cache --
+        # (solo routing automatico, `ctx_growth=True`: su una richiesta esplicita
+        # -Nk la lettera del client vince, niente aggancio)
+        if ctx_growth:
+            _keep = self._growth_keep_dep(group_name, need, ctx, session_id, out_tokens)
+            if _keep is not None:
+                if getattr(self.policy, "deployment_sticky_per_capability", False):
+                    self.dep_cap_sticky_set(session_id, need, _keep["unique"])
+                else:
+                    self.dep_sticky_set(session_id, _keep["unique"])
+                return _keep
         # --- WARM POOL (caldi propri): PRIMA del -dim e della scala -------
         # Su -go/-fallback il caldo non si consulta: il pool warm traccia solo
         # i free-dims e i canari/refill lì sarebbero sonde sprecate.
@@ -5522,10 +5616,8 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
 
         # --- PESCA NORMALE (adaptive_pick + recency) ---------------------
         dep = self.pick_deployment(group_name, need=need, ctx=ctx, prefer_holder=prefer_holder)
-        # Se lo sticky era su un gruppo dim più piccolo e ora serve un gruppo
-        # più grande: stesso provider+modello nella stessa sessione (crescita
-        # cache-preserving). Il pick normale ha già scelto; se matcha
-        # modello+key dello sticky, riagganciamo lo sticky al nuovo gruppo.
+        # (La crescita cache-preserving -- sticky su un gruppo dim più piccolo
+        # -- e' gia' stata gestita in testa: `_growth_keep_dep`.)
         if dep is not None:
             # --- SET STICKY: free bucket, sessione non anonima -------------
             if session_id and not self._is_renewal_bucket(group_name) and not opencode_cautious_request():

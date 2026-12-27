@@ -53,7 +53,7 @@ from .chat_helpers import (
 )
 from .chat_media import _stt_bridge
 from .chat_stream import _stream_with_fallback
-from .ctxcompact import compact_tool_outputs, ctxcompact_config_from_policy, frontier_boundary, should_compact
+from .ctxcompact import compact_tool_outputs, ctxcompact_config_from_policy, should_compact
 from .effort import effort_token_from_request, set_effort
 from .forwarder import UpstreamError, _client_attribution
 from .histnorm import hist_config_from_policy, normalize_messages
@@ -567,6 +567,7 @@ class _ChatCompletion:
                 prefer_holder=self._paid_holder,
                 prefer_fast=(not self.stream) and not self._pre_redirect,
                 out_tokens=refill_out_budget(self.payload, gw_state.router.policy),
+                ctx_growth=not self.explicit_req,
             )
 
     def _reject_without_deployment(self):
@@ -749,26 +750,20 @@ class _ChatCompletion:
 
     def _audit_prefix(self):
         """Audit del prefisso (F4) e log della richiesta instradata."""
-        # AUDIT DEL PREFISSO (F4): prima di spendere la cache a monte, impronta
-        # il prefisso [1:frontier] e dice perche' e' cambiato (se e' cambiato).
-        # 'identity' = colpa nostra (system/inject), 'prefix' = ctxcompact,
-        # histnorm o riscrittura del client. Osservabilita': nessun effetto sulla
-        # scelta del deployment, ma F10 lo usa come breadcrumb sui 503.
+        # AUDIT DEL PREFISSO (F4): prima di spendere la cache a monte, hash
+        # cumulativo per messaggio del payload (dopo identita'/histnorm/
+        # ctxcompact) confrontato sul SOLO prefisso comune col turno prima:
+        # dice se e dove e' cambiato. 'identity' = colpa nostra (system/
+        # inject), 'prefix' = ctxcompact, histnorm o riscrittura del client.
+        # Osservabilita': nessun effetto sulla scelta del deployment, ma F10
+        # lo usa come breadcrumb sui 503.
         self._aud = None
         if getattr(gw_state.router.policy, "cache_prefix_audit", True) and self.session_id:
-            self._bnd = self._crep.get("boundary") if (self._do_compact and self._crep.get("changed")) else None
-            if self._bnd is None:
-                try:
-                    self._bnd = frontier_boundary(
-                        self.payload.get("messages") or [], self._cc, self._max_in, gw_state.router.ctx_boundary_floor(self.session_id), self._div_eff
-                    )
-                except Exception:  # noqa: BLE001
-                    self._bnd = None
-            self._aud = gw_state.router.audit_prefix(self.session_id, self.payload.get("messages") or [], self._bnd)
+            self._aud, self._bnd = gw_state.router.audit_prefix_ex(self.session_id, self.payload.get("messages") or [])
             metrics.inc("nx_cache_audit_total", (self._aud,))
             if self._aud in ("identity", "prefix"):
                 log.info(
-                    "[cache-audit] ses=%s prefisso MUTATO (%s, boundary=%s): cache upstream riparte da li'",
+                    "[cache-audit] ses=%s prefisso MUTATO (%s, primo messaggio diverso=%s): cache upstream riparte da li'",
                     self.session_id,
                     self._aud,
                     self._bnd,

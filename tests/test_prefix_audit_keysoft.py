@@ -63,8 +63,8 @@ def test_audit_states(router):
 
 def test_audit_skips_and_ttl(router):
     assert router.audit_prefix(None, _msgs(), 5) == "skip"
-    assert router.audit_prefix("S", _msgs(), None) == "skip"
-    assert router.audit_prefix("S", _msgs(), 1) == "skip"
+    assert router.audit_prefix("S", [{"role": "system", "content": "x"}]) == "skip"
+    assert router.audit_prefix("S", "non-lista") == "skip"
     m = _msgs()
     router.audit_prefix("S", m, 5)
     rec = router._prefix_fp["S"]

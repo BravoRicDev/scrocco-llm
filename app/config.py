@@ -445,14 +445,56 @@ def _classify(row: dict[str, str], today: date) -> dict[str, Any]:
     }
 
 
-# Gli unique (`gruppo__modello__<indice>`) nascono dal mescolamento dei
-# deployment dentro ogni modello. Col `random` globale l'indice cambiava a
-# ogni avvio: statistiche e cooldown salvati per unique finivano, dopo un
-# restart, attaccati a un deployment diverso; e con piu' worker ognuno aveva
-# la sua mappa unique -> chiave. Il mescolamento resta, ma e' funzione del
-# CONTENUTO del CSV: stesso CSV -> stessi unique, in ogni processo e dopo
-# ogni riavvio; un CSV modificato rimescola. `GatewayConfig(seed=...)` (test)
-# continua a usare il `random` globale seminato.
+# L'ORDINE dei deployment dentro ogni modello nasce dal mescolamento. Col
+# `random` globale cambiava a ogni avvio e con piu' worker ognuno aveva il
+# suo. Il mescolamento resta, ma e' funzione del CONTENUTO del CSV: stesso
+# CSV -> stesso ordine, in ogni processo e dopo ogni riavvio; un CSV
+# modificato rimescola. `GatewayConfig(seed=...)` (test) continua a usare il
+# `random` globale seminato.
+# Gli unique NON dipendono piu' dalla posizione: vedi `stable_dep_id`.
+def stable_dep_id(model: str, provider: str, endpoint: str, key: str) -> str:
+    """Id STABILE e breve di una riga (`k` + 8 hex), ultimo segmento del
+    unique `gruppo__modello__<id>`. Deriva da modello+provider+endpoint+hash
+    della chiave: non dipende dalla posizione nel gruppo, quindi una ricarica
+    del CSV (righe aggiunte/tolte, rimescolamento, cambio giorno) NON sposta
+    sticky/detentore/statistiche su un'altra chiave. La chiave non compare
+    mai in chiaro: entra solo il suo SHA-256, e dell'impronta finale restano
+    32 bit (non invertibili). La `k` iniziale lo distingue dai vecchi indici
+    posizionali (solo cifre)."""
+    kh = hashlib.sha256(str(key or "").encode("utf-8", errors="replace")).hexdigest()
+    raw = "\x1f".join((str(model or ""), str(provider or ""),
+                       str(endpoint or "").rstrip("/"), kh))
+    return "k" + hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:8]
+
+
+def remap_legacy_uniques(obj, mapping: dict):
+    """Migrazione dello stato PERSISTITO prima degli id stabili: sostituisce
+    (chiavi di dict e valori stringa, ricorsivo) i vecchi unique posizionali
+    `gruppo__modello__<indice>` con quelli stabili. `mapping` e'
+    `GatewayConfig.legacy_uniques`. Una voce gia' presente col nome nuovo
+    vince su quella migrata. Senza mapping o senza corrispondenze ritorna
+    l'oggetto equivalente (nessun effetto sui file gia' nel nuovo formato)."""
+    if not mapping:
+        return obj
+    if isinstance(obj, str):
+        return mapping.get(obj, obj)
+    if isinstance(obj, dict):
+        out = {}
+        moved = []
+        for k, v in obj.items():
+            v2 = remap_legacy_uniques(v, mapping)
+            if isinstance(k, str) and k in mapping:
+                moved.append((mapping[k], v2))
+            else:
+                out[k] = v2
+        for k, v2 in moved:
+            out.setdefault(k, v2)
+        return out
+    if isinstance(obj, list):
+        return [remap_legacy_uniques(v, mapping) for v in obj]
+    return obj
+
+
 def _shuffle_rng(rows: list[list[str]]) -> random.Random:
     digest = hashlib.sha256("\x1e".join("\x1f".join(r) for r in rows).encode("utf-8")).hexdigest()
     return random.Random(digest)
@@ -937,14 +979,29 @@ class GatewayConfig:
         dims_ranked: list[tuple[int, str]] = []
         tail_go: list[str] = []
         tail_fb: list[str] = []
+        # vecchio unique posizionale -> unique stabile (solo per migrare lo
+        # stato persistito al boot: vedi `remap_legacy_uniques`).
+        self.legacy_uniques: dict[str, str] = {}
         for gname, gdeps, cap in built:
             lst = []
+            _seen_ids: dict[str, int] = {}
             for idx, d in enumerate(gdeps):
                 meta = d["meta"]
                 model_final, needs_openai = infer_model_prefix(
                     meta["modello"], meta["endpoint"])
                 tier = "free" if meta["category"] in ("priority", "zen") else "paid"
-                unique = f"{gname}__{slugify_model(model_final)}__{idx}"
+                _slug = slugify_model(model_final)
+                # ID STABILE (non posizionale): stessa riga -> stesso unique
+                # anche dopo una ricarica del CSV. Righe gemelle (stesso
+                # modello+provider+endpoint+chiave nello stesso gruppo)
+                # prendono un progressivo `-2`, `-3`...
+                _sid = stable_dep_id(model_final, meta.get("provider") or "",
+                                     meta["endpoint"], d["key"])
+                _dup = _seen_ids[f"{_slug}/{_sid}"] = _seen_ids.get(f"{_slug}/{_sid}", 0) + 1
+                if _dup > 1:
+                    _sid = f"{_sid}-{_dup}"
+                unique = f"{gname}__{_slug}__{_sid}"
+                self.legacy_uniques[f"{gname}__{_slug}__{idx}"] = unique
                 lst.append({
                     "unique": unique,
                     "group": gname,

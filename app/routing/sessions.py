@@ -373,48 +373,86 @@ class SessionMixin:
             evict_oldest(d, entry_ts)
 
     def audit_prefix(self, session_id: str | None, messages,
-                     boundary: int | None) -> str:
-        """Impronta SHA-256 (16 hex) del PREFISSO canonico [1:boundary] e del
-        system message [0], confrontata con la richiesta precedente della
-        stessa sessione. Motivi: 'new' (prima vista), 'ok' (prefisso identico:
-        la cache a monte E' riusabile), 'identity' (cambiato SOLO il system:
-        siamo noi, rotazione/inject_identity), 'prefix' (cambiato il corpo:
-        ctxcompact/histnorm o riscrittura del client), 'skip' (non calcolabile).
-        Funzione pura dei byte: nessun effetto su routing/pick."""
-        if not session_id or not isinstance(messages, list) \
-                or boundary is None or boundary < 2 or len(messages) < 2:
-            return "skip"
+                     boundary: int | None = None, *,
+                     unique: str | None = None) -> str:
+        """Vedi `audit_prefix_ex`: ritorna solo il motivo. `boundary` e'
+        accettato per compatibilita' e ignorato (niente piu' frontiera mobile)."""
+        return self.audit_prefix_ex(session_id, messages, unique=unique)[0]
+
+    def audit_prefix_ex(self, session_id: str | None, messages, *,
+                        unique: str | None = None) -> tuple[str, int | None]:
+        """Audit del prefisso con HASH CUMULATIVO PER MESSAGGIO.
+
+        Per ogni messaggio i>=1 si tiene c_i = H(c_{i-1} + H(messaggio_i))
+        (8 byte); il system [0] ha la sua impronta a parte. Fra due turni si
+        confronta SOLO il prefisso comune (i primi min(n_prima, n_adesso)
+        messaggi): una history che e' soltanto cresciuta da' 'ok', senza i
+        falsi positivi della vecchia impronta su `[1:boundary]` (la frontiera
+        avanzava e l'hash cambiava a prefisso intatto).
+
+        Va chiamata sul payload REALMENTE inviato a monte (dopo le mutazioni).
+        Con `unique` il confronto e' per (sessione, deployment): e' la forma
+        per il punto d'invio per-tentativo; senza, e' per sessione.
+
+        Ritorna (motivo, indice): 'new' (prima vista), 'ok' (prefisso comune
+        identico: la cache a monte E' riusabile), 'identity' (cambiato SOLO
+        il system: siamo noi, rotazione/inject_identity), 'prefix' (cambiato
+        il corpo: ctxcompact/histnorm o riscrittura del client), 'skip' (non
+        calcolabile). `indice` = primo messaggio divergente ('identity' -> 0),
+        altrimenti None. Funzione pura dei byte: nessun effetto su routing."""
+        if not session_id or not isinstance(messages, list) or len(messages) < 2:
+            return "skip", None
         try:
-            body = json.dumps(messages[1:boundary], sort_keys=True,
-                              separators=(",", ":"), default=str)
-            sysm = messages[0] if isinstance(messages[0], dict) else None
-            sysb = json.dumps(sysm, sort_keys=True, separators=(",", ":"),
-                              default=str)
+            sysb = json.dumps(messages[0] if isinstance(messages[0], dict) else None,
+                              sort_keys=True, separators=(",", ":"), default=str)
+            h_sys = hashlib.sha256(sysb.encode("utf-8", errors="replace")).hexdigest()[:16]
+            chain = bytearray()
+            cur = b""
+            for m in messages[1:]:
+                mb = json.dumps(m, sort_keys=True, separators=(",", ":"), default=str)
+                cur = hashlib.sha256(
+                    cur + hashlib.sha256(mb.encode("utf-8", errors="replace")).digest()).digest()[:8]
+                chain += cur
+            body = bytes(chain)
         except Exception:                       # noqa: BLE001
-            return "skip"
-        h_body = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16]
-        h_sys = hashlib.sha256(sysb.encode("utf-8", errors="replace")).hexdigest()[:16]
+            return "skip", None
         now = time.time()
         reg = getattr(self, "_prefix_fp", None)
         if reg is None:
             reg = {}
             self._prefix_fp = reg
-        prev = reg.get(session_id)
-        if prev is not None and now - prev[2] > self._guard_sec():
+        key = session_id if not unique else f"{session_id}\x1f{unique}"
+        prev = reg.get(key)
+        if prev is not None and (now - prev[2] > self._guard_sec()
+                                 or not isinstance(prev[0], (bytes, bytearray))):
             prev = None
+        idx: int | None = None
         if prev is None:
             reason = "new"
-        elif prev[0] == h_body and prev[1] == h_sys:
-            reason = "ok"
-        elif prev[0] == h_body:
-            reason = "identity"
         else:
-            reason = "prefix"
-        reg[session_id] = (h_body, h_sys, now)
+            n = min(len(prev[0]), len(body)) // 8      # messaggi comuni (dopo il system)
+            same_body = n == 0 or prev[0][(n - 1) * 8:n * 8] == body[(n - 1) * 8:n * 8]
+            if same_body and prev[1] == h_sys:
+                reason = "ok"
+            elif same_body:
+                reason, idx = "identity", 0
+            else:
+                reason = "prefix"
+                # la catena e' cumulativa: dopo la prima divergenza resta
+                # diversa -> ricerca binaria del primo messaggio cambiato.
+                lo, hi = 0, n - 1
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if prev[0][mid * 8:mid * 8 + 8] == body[mid * 8:mid * 8 + 8]:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                idx = lo + 1
+        reg[key] = (body, h_sys, now)
         if len(reg) > SESSION_MAP_CAP:
             drop_expired(reg, fingerprint_ts, now, self._guard_sec())
             evict_oldest(reg, fingerprint_ts)
-        return reason
+        return reason, idx
 
     def _refresh_session(self, session_id: str, now: float | None = None) -> None:
         """Rinnova l'ownership di TUTTI i deployment ancora posseduti dalla
@@ -467,6 +505,13 @@ class SessionMixin:
             return
         now = time.time()
         d = self._dep_sess()
+        if self._owner_keeps_dep(session_id, unique, now):
+            # Un'ALTRA sessione attiva ha qui la cache calda: il successo di
+            # questa sessione (ultima spiaggia, gara, unique esplicito) NON
+            # le toglie la proprieta'. Al prossimo turno la guardia manda
+            # QUESTA sessione su un altro candidato; l'altra tiene lo sticky.
+            self._refresh_session(session_id, now)
+            return
         d[unique] = (session_id, now)
         self._sess_deps().setdefault(session_id, set()).add(unique)
         # rinnova anche gli altri dep posseduti: la sessione e' viva.
@@ -476,6 +521,32 @@ class SessionMixin:
             for k, (_s, ts) in list(d.items()):
                 if now - ts > _ttl:
                     d.pop(k, None)
+
+    def _owner_keeps_dep(self, session_id: str, unique: str,
+                         now: float | None = None) -> bool:
+        """True se `unique` appartiene a un'ALTRA sessione ATTIVA con la
+        cache calda proprio li': ne e' la proprietaria (guardia viva) e il
+        suo detentore cache (ultimo successo) e' `unique`, da meno di
+        `warm_borrow_idle_sec` (oltre, il dep e' "in disuso" e si presta/
+        trasferisce come prima). In quel caso un successo di `session_id`
+        non deve usurpare la proprieta'."""
+        ent = self._dep_sess().get(unique)
+        if not ent:
+            return False
+        owner, ts = ent
+        if not owner or owner == session_id:
+            return False
+        now = time.time() if now is None else now
+        win = self._guard_sec()
+        if (now - ts) >= win:
+            return False
+        if getattr(self.policy, "warm_borrow_enabled", True):
+            win = min(win, policy_float(self.policy, "warm_borrow_idle_sec",
+                                        240.0, falsy=0.0))
+        if self._dep_idle_age(unique, now) >= win:
+            return False                           # deployment fermo: si presta
+        hold = self._cache_ok().get(owner)
+        return bool(hold and hold[0] == unique and (now - hold[1]) < win)
 
     def other_session_recent(self, unique: str) -> bool:
         """True se `unique` e' stato servito con successo da un'ALTRA
@@ -677,14 +748,22 @@ class SessionMixin:
         src = getattr(self, "_prefix_fp", None)
         out: list[dict] = []
         for sid, rec in (src if isinstance(src, dict) else {}).items():
+            sid, _sep, _dep = str(sid).partition("\x1f")
             if session_id and sid != session_id:
                 continue
             try:
                 h_body, h_sys, ts = rec[0], rec[1], float(rec[2])
             except (TypeError, IndexError, ValueError):
                 continue
-            out.append({"session_id": sid, "body_fp": h_body,
-                        "sys_fp": h_sys, "age_sec": round(now - ts, 1)})
+            _row = {"session_id": sid, "body_fp": h_body,
+                    "sys_fp": h_sys, "age_sec": round(now - ts, 1)}
+            if isinstance(h_body, (bytes, bytearray)):
+                # catena cumulativa: si mostra l'ultimo anello + n. messaggi
+                _row["body_fp"] = bytes(h_body[-8:]).hex()
+                _row["messages"] = len(h_body) // 8 + 1
+            if _dep:
+                _row["deployment"] = _dep
+            out.append(_row)
         return out
 
     def session_dep_guard_view(self, now: float | None = None) -> list[dict]:
