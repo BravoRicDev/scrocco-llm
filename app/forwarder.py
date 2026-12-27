@@ -2302,7 +2302,9 @@ def _client_attribution(request) -> dict[str, str]:
             out[name] = v.strip()
     for name in ("user-agent", "x-opencode-client", "x-opencode-request",
                  "x-opencode-project", "x-opencode-session",
-                 "x-session-affinity", "x-session-id"):
+                 "x-session-affinity", "x-session-id",
+                 "x-opencode-session-id", "x-opencode-parent-session-id",
+                 "x-parent-session-id"):
         v = headers.get(name) or ""
         if isinstance(v, str) and v.strip():
             out[name] = v.strip()
@@ -2366,6 +2368,13 @@ def _opencode_upstream_headers(dep: dict, *,
         "x-opencode-project": (client.get("x-opencode-project")
                                or "default").strip(),
     }
+    # Passthrough fedele: solo gli header che il client ha inviato davvero.
+    if is_oc:
+        for name in ("x-session-affinity", "x-session-id",
+                     "x-opencode-session-id", "x-opencode-parent-session-id",
+                     "x-parent-session-id"):
+            if client.get(name):
+                out[name] = client[name]
     if os.environ.get("SNIFF_HEADERS"):
         log.warning("[sniff] opencode upstream headers=%s "
                     "(client_opencode=%s spoof=%s)",
