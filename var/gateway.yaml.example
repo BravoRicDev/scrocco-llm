@@ -147,6 +147,13 @@ anon_session_fingerprint: true
 # client passano intatti (il suo system prompt in posizione 0 viene inoltrato).
 inject_identity: true
 
+# Crescita del contesto cache-preserving: quando il contesto cresce e la
+# richiesta sale a un gruppo dim piu' grande, la sessione resta sul deployment
+# dove ha la cache calda finche' la finestra di quel modello basta (poi stesso
+# modello+chiave nel gruppo richiesto). Solo routing automatico, bucket
+# free-dims. false = pick normale nel gruppo richiesto.
+ctx_growth_keep_dep: true
+
 # Il fingerprint anonimo considera solo i primi N caratteri del system prompt
 # (0 = tutto il prompt): evita che timestamp/dati di contesto accodati ad ogni
 # turno cambino l'id sessione, mantenendo sticky e prompt-cache calde.

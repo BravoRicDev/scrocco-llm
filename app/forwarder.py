@@ -1179,8 +1179,14 @@ def strip_client_fields(body: dict, fields=None) -> int:
 # deployment la rifiuta (4xx che cita il campo) il parametro viene disattivato
 # SOLO per quel deployment, in memoria (per processo), e la stessa richiesta
 # viene ritentata subito senza il campo.
+# Rifiuto GENERICO (400/422 che NON cita il campo, es. "Bad Request", "Extra
+# inputs are not permitted"): la stessa richiesta viene ritentata UNA volta
+# senza il campo; il parametro e' disattivato solo se il ritento passa, se
+# fallisce ancora al client torna l'errore originale. La prova non si ripete
+# sui deployment che hanno gia' accettato il campo (`_PCK_OK`).
 _PCK_FIELD = "prompt_cache_key"
 _PCK_DISABLED: set[str] = set()
+_PCK_OK: set[str] = set()
 
 
 def prompt_cache_key_of(session: str | None) -> str | None:
@@ -1221,6 +1227,11 @@ def prompt_cache_key_rejected(dep: dict, status: int | None,
         return False
     if not (400 <= st < 500) or _PCK_FIELD not in (detail or ""):
         return False
+    _pck_disable(dep, st)
+    return True
+
+
+def _pck_disable(dep: dict, st) -> None:
     u = dep.get("unique")
     if u not in _PCK_DISABLED:
         _PCK_DISABLED.add(u)
@@ -1228,7 +1239,46 @@ def prompt_cache_key_rejected(dep: dict, status: int | None,
         log.warning("[prompt-cache-key] %s: campo rifiutato dal provider "
                     "(HTTP %s) -> disattivato per questo deployment, ritento "
                     "senza", u or "?", st)
+
+
+def prompt_cache_key_probe(dep: dict, status: int | None) -> bool:
+    """True se un 400/422 che NON cita il campo merita la prova "stessa
+    richiesta senza `prompt_cache_key`": solo finche' il deployment non ha
+    mai accettato il campo."""
+    return status in (400, 422) and dep.get("unique") not in _PCK_OK
+
+
+def prompt_cache_key_probed(dep: dict, status: int | None,
+                            retry_status: int | None) -> bool:
+    """Esito della prova: True (e parametro disattivato per QUEL deployment)
+    solo se il ritento senza campo e' passato (<400)."""
+    if retry_status is None or retry_status >= 400:
+        return False
+    _pck_disable(dep, status)
     return True
+
+
+def audit_sent_prefix(body: dict, dep: dict, session: str | None) -> None:
+    """AUDIT del prefisso sul payload REALMENTE inviato a monte (dopo
+    content-string, thinking-replay, thought-signature, clamp; prima della
+    traduzione di protocollo), per (sessione, deployment). Solo osservabilita'
+    (metrica `nx_cache_audit_sent_total`, distinta da quella per-richiesta di
+    chat_completions): non tocca il body ne' il routing e non solleva mai. Il
+    ritento con la history originale risulta 'prefix': e' atteso."""
+    try:
+        router = getattr(gw_state, "router", None)
+        _audit = getattr(router, "audit_prefix_sent", None)
+        if not session or _audit is None or not getattr(
+                getattr(router, "policy", None), "cache_prefix_audit", True):
+            return
+        aud, idx = _audit(session, body.get("messages"), dep.get("unique"))
+        metrics.inc("nx_cache_audit_sent_total", (aud,))
+        if aud in ("identity", "prefix"):
+            log.info("[cache-audit-sent] ses=%s dep=%s prefisso inviato "
+                     "MUTATO (%s, primo messaggio diverso=%s)",
+                     session, dep.get("unique", "?"), aud, idx)
+    except Exception:
+        report_suppressed("forwarder.audit_sent_prefix")
 
 
 def usage_cached_sse(chunk: bytes) -> bytes:
@@ -4981,6 +5031,7 @@ truncation_hook=None,
             log.info("[thought_sig] Google provider, injecting for request")
             _inject_thought_signatures(body)
         clamp_max_tokens(body, dep, hook=maxtok_hook)
+        audit_sent_prefix(body, dep, session)
         _style = proto.style_of(dep)
         if _style != proto.CHAT:
             _up = proto.translate_request(_style, body, dep)
@@ -5020,22 +5071,43 @@ truncation_hook=None,
 
         # `prompt_cache_key` (generata dal gateway) rifiutata: disattivata per
         # questo deployment, STESSA richiesta ritentata una volta senza.
-        if _pck and 400 <= resp.status_code < 500 and prompt_cache_key_rejected(
+        # Rifiuto generico (400/422 che non cita il campo): stessa prova, ma il
+        # parametro e' disattivato solo se il ritento passa; altrimenti resta
+        # l'errore ORIGINALE. Siamo prima del primo chunk: nulla e' uscito.
+        _pck_cited = _pck and 400 <= resp.status_code < 500 and \
+            prompt_cache_key_rejected(
                 dep, resp.status_code,
-                (await _safe_aread(resp)).decode(errors="replace")):
+                (await _safe_aread(resp)).decode(errors="replace"))
+        if _pck_cited or (_pck and prompt_cache_key_probe(
+                dep, resp.status_code)):
             try:
                 await resp.aclose()
             except Exception:
                 pass
+            _resp0 = resp
             _up.pop(_PCK_FIELD, None)
             try:
                 req = _cli.build_request("POST", url, json=_up, headers=headers,
                                          **_timeout_kw(dep, ctx_est))
                 resp = await _cli.send(req, stream=True)
             except httpx.TimeoutException as exc:
-                raise UpstreamError(None, f"upstream timeout: {exc}") from exc
+                if _pck_cited:
+                    raise UpstreamError(None, f"upstream timeout: {exc}") from exc
+                resp = _resp0
             except httpx.HTTPError as exc:
-                raise UpstreamError(None, f"upstream connection error: {exc}") from exc
+                if _pck_cited:
+                    raise UpstreamError(None, f"upstream connection error: {exc}") from exc
+                resp = _resp0
+            if not _pck_cited and resp is not _resp0 and \
+                    not prompt_cache_key_probed(dep, _resp0.status_code,
+                                                resp.status_code):
+                try:
+                    await resp.aclose()
+                except Exception:
+                    pass
+                resp = _resp0
+        elif _pck and resp.status_code < 400:
+            _PCK_OK.add(dep.get("unique"))
 
         if resp.status_code in RETRYABLE_STATUS:
             raw = (await _safe_aread(resp)).decode(errors="replace")[:500]
@@ -5261,6 +5333,7 @@ truncation_hook=None,
             log.info("[thought_sig] Google provider, injecting for request")
             _inject_thought_signatures(body)
         clamp_max_tokens(body, dep, hook=maxtok_hook)
+        audit_sent_prefix(body, dep, session)
         _style = proto.style_of(dep)
         _up = (body if _style == proto.CHAT
                else proto.translate_request(_style, body, dep))
@@ -5286,16 +5359,32 @@ truncation_hook=None,
 
         # `prompt_cache_key` (generata dal gateway) rifiutata: disattivata per
         # questo deployment, STESSA richiesta ritentata una volta senza.
-        if _pck and 400 <= resp.status_code < 500 and prompt_cache_key_rejected(
-                dep, resp.status_code, resp.text):
+        # Rifiuto generico (400/422 che non cita il campo): stessa prova, ma il
+        # parametro e' disattivato solo se il ritento passa; altrimenti resta
+        # l'errore ORIGINALE.
+        _pck_cited = _pck and 400 <= resp.status_code < 500 and \
+            prompt_cache_key_rejected(dep, resp.status_code, resp.text)
+        if _pck_cited or (_pck and prompt_cache_key_probe(
+                dep, resp.status_code)):
+            _resp0 = resp
             _up.pop(_PCK_FIELD, None)
             try:
                 resp = await self._client_for(url, dep.get("api_key", "")).post(
                     url, json=_up, headers=headers, **_timeout_kw(dep, ctx_est))
             except httpx.TimeoutException as exc:
-                raise UpstreamError(None, f"upstream timeout: {exc}") from exc
+                if _pck_cited:
+                    raise UpstreamError(None, f"upstream timeout: {exc}") from exc
+                resp = _resp0
             except httpx.HTTPError as exc:
-                raise UpstreamError(None, f"upstream connection error: {exc}") from exc
+                if _pck_cited:
+                    raise UpstreamError(None, f"upstream connection error: {exc}") from exc
+                resp = _resp0
+            if not _pck_cited and resp is not _resp0 and \
+                    not prompt_cache_key_probed(dep, _resp0.status_code,
+                                                resp.status_code):
+                resp = _resp0
+        elif _pck and resp.status_code < 400:
+            _PCK_OK.add(dep.get("unique"))
 
         if resp.status_code >= 400:
             rl = _rate_limits_from(resp)

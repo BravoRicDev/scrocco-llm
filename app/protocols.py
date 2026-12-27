@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.parse
 from typing import Any, AsyncIterator
 
 CHAT = "chat"
@@ -377,7 +378,16 @@ def _mark_last_block(blocks: Any, cc: dict | None) -> bool:
 
 
 def _is_anthropic_dep(dep: dict) -> bool:
-    return ("anthropic" in str(dep.get("api_base") or "").lower()
+    """Anthropic vero: HOST `anthropic.com`/`*.anthropic.com` oppure modello
+    `claude*`. "anthropic" nel solo PERCORSO (endpoint compatibili di terzi:
+    `api.z.ai/api/anthropic`, `api.moonshot.ai/anthropic`) non basta."""
+    base = str(dep.get("api_base") or "").strip().lower()
+    try:
+        host = urllib.parse.urlsplit(
+            base if "//" in base else "//" + base).hostname or ""
+    except ValueError:
+        host = ""
+    return (host == "anthropic.com" or host.endswith(".anthropic.com")
             or "claude" in str(dep.get("model") or "").lower())
 
 

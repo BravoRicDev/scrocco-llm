@@ -37,7 +37,7 @@ from .atomic_store import freeze_json as _freeze_json
 from .atomic_store import load_json as _load_json
 from .atomic_store import save_json_text as _save_json_text
 from .caution import background_cautious_enabled
-from .config import csv_mtime_ns, maybe_reload, remap_legacy_uniques
+from .config import csv_mtime_ns, drop_legacy_uniques, maybe_reload, remap_legacy_uniques
 from .forwarder import (
     apply_cooldown_policy,
     set_adaptive_timeout,
@@ -316,10 +316,46 @@ async def _forward_coalesced(policy_obj, payload: dict, extra_key: str, factory)
     return copy.deepcopy(res)
 
 
+# True se a questo boot `_legacy_remap` ha davvero cambiato qualcosa: lo stato
+# migrato va riscritto SUBITO (`_save_migrated_state`), cosi' la migrazione e'
+# una tantum e ai boot successivi i file sono gia' nel nuovo formato.
+_legacy_migrated = False
+
+
 def _legacy_remap(data):
     """Stato salvato PRIMA degli id stabili (unique posizionali): rinomina le
-    voci sul nuovo unique della stessa riga. No-op sui file gia' migrati."""
-    return remap_legacy_uniques(data, getattr(gw_state.config, "legacy_uniques", None) or {})
+    voci sul nuovo unique della stessa riga e SCARTA quelle col vecchio nome
+    che la mappa di oggi non sa attribuire (mai orfane: a un boot futuro
+    cadrebbero su un'altra chiave). No-op sui file gia' migrati."""
+    global _legacy_migrated
+    mapping = getattr(gw_state.config, "legacy_uniques", None) or {}
+    if not mapping:
+        return data
+    out = drop_legacy_uniques(remap_legacy_uniques(data, mapping), mapping)
+    if out != data:
+        _legacy_migrated = True
+    return out
+
+
+def _save_migrated_state() -> None:
+    """Dopo i load del boot: se la migrazione degli unique ha cambiato lo
+    stato, lo salva subito (stats, cooldown, routing, salute chiavi). I
+    salvataggi dello stato GLOBALE restano del solo leader (gia' cosi' nelle
+    singole funzioni)."""
+    global _legacy_migrated
+    if not _legacy_migrated:
+        return
+    _legacy_migrated = False
+    try:
+        _maybe_save_adaptive_stats(force=True)
+        _maybe_save_cooldowns(force=True)
+        _maybe_save_routing_state(force=True)
+        kh = gw_state.KEYHEALTH
+        if kh is not None:
+            kh.save()
+        log.info("[migrazione] unique posizionali -> id stabili: stato migrato salvato")
+    except Exception as exc:  # mai bloccare lo startup
+        log.warning("[migrazione] salvataggio stato migrato fallito (%s)", exc)
 
 
 def _migrate_keyhealth_uniques() -> None:

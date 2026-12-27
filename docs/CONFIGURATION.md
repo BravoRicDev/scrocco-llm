@@ -114,6 +114,41 @@ Every field is optional; defaults live in `app/policy.py`. Groups:
   con `You are <modello upstream>...`. Con `false` i `messages` del client
   passano intatti (il suo system prompt in posizione 0 viene inoltrato) e resta
   solo l'impostazione di `model` sul deployment scelto.
+- **Crescita del contesto**: `ctx_growth_keep_dep` (default `true`). Quando il
+  contesto cresce e la richiesta sale a un gruppo dim piu' grande, la sessione
+  resta sul deployment dove ha la cache calda (detentore/sticky) finche' la
+  finestra di quel modello basta, poi prova lo stesso modello+chiave nel gruppo
+  richiesto. Vale solo per il routing automatico sui bucket free-dims e solo se
+  il deployment e' sano (cooldown, ritiro, drain, quarantena, circuit breaker
+  di deployment e di modello lo escludono). `false` = pick normale.
+- **Cache di prompt del provider** (nessuna chiave di policy dedicata):
+  - `prompt_cache_key`: verso gli upstream in stile chat il gateway aggiunge
+    una chiave stabile per sessione se il client non la manda. Se il
+    deployment la rifiuta (4xx che cita il campo, oppure 400/422 generico
+    seguito da un ritento riuscito senza il campo) viene disattivata per quel
+    solo deployment, in memoria. Un 400/422 generico che fallisce anche senza
+    il campo torna al client com'era. Si spegne ovunque aggiungendo
+    `prompt_cache_key` a `strip_client_fields`.
+  - `cache_control` automatico: verso i deployment `api_style: messages`
+    Anthropic (host `*.anthropic.com` oppure modello `claude*`; "anthropic"
+    nel solo percorso di un endpoint compatibile di terzi non basta) il
+    gateway mette un breakpoint
+    `cache_control: {type: ephemeral}` sul system (o sull'ultimo tool se non
+    c'e' system) quando il client non ne manda. I `cache_control` del client
+    sono inoltrati cosi' come sono (massimo 4, restano gli ultimi).
+  - Usage cached: i token letti dalla cache in qualunque formato provider
+    (`prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`,
+    `cache_read_input_tokens`, `cached_tokens`) sono scritti nel ledger e
+    propagati al client come `usage.prompt_tokens_details.cached_tokens`,
+    in streaming e non.
+  - Audit del prefisso (`cache_aware.prefix_audit`, default `true`): oltre
+    all'audit per richiesta (`nx_cache_audit_total`), il payload realmente
+    inviato e' confrontato per (sessione, deployment) al punto d'invio
+    (`nx_cache_audit_sent_total`: `new`/`ok`/`identity`/`prefix`/`skip`/
+    `throttled`). L'hash e' sincrono: per non pesare sull'event loop ogni
+    audit prenota 50 volte il proprio costo (al piu' ~2% del tempo a regime,
+    0,5 s di raffica); oltre, il tentativo e' contato `throttled` e non
+    misurato. Il ritento con la history originale risulta `prefix`: e' atteso.
 - **Canary / hedge**: `canary_warm_last`, `go_preferred_models`,
   `stream_hedge_*`, `slow_race_*`, `slow_canary_after_ms`, `hunt_*`,
   `cold_spread_pct`. Il canary lento ha un timing **proprio**

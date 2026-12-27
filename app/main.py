@@ -198,6 +198,7 @@ async def lifespan(_app: FastAPI):
     _bootstrap_runtime_from_logs()  # finestre 24h uso/probe dal log
     _load_thought_sigs()  # firme Gemini: sopravvivono al restart
     _maybe_save_adaptive_stats(force=True)  # baseline subito
+    _save_migrated_state()  # migrazione unique una tantum: stato riscritto ora
     # Multi-worker: da qui le osservazioni globali si replicano sugli altri
     # worker (dopo i load: lo stato letto da disco e' gia' comune a tutti).
     await cluster.start(gw_state.router, gw_state.KEYHEALTH)
@@ -377,6 +378,7 @@ from .runtime_persistence import (  # noqa: E402
     _maybe_save_thought_sigs,
     _migrate_keyhealth_uniques,
     _nightly_scheduler,
+    _save_migrated_state,
     _watcher,
 )
 

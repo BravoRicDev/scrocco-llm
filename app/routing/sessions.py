@@ -20,6 +20,21 @@ from ..session_ctx import current_session
 from .evict import SESSION_MAP_CAP, drop_expired, entry_ts, evict_oldest, fingerprint_ts
 from .lazy import lazy_dict
 
+# AUDIT prefisso sul payload REALMENTE inviato (per sessione+deployment):
+# registro a parte `sessione -> {unique: impronta}` con tetti propri, cosi' le
+# voci per-tentativo non sfrattano quelle per-sessione e la pulizia per
+# sessione le toglie con un solo pop.
+PREFIX_SENT_SESS_CAP = 1024
+PREFIX_SENT_DEPS_CAP = 4
+# Costo: l'hash e' sincrono (misurato 17-21 ms su 1,6 MB di messaggi) e qui si
+# paga a ogni TENTATIVO. Tetto a ciclo di lavoro: ogni audit "prenota" 50 volte
+# il proprio costo (=> al piu' ~2% del tempo dell'event loop a regime), con
+# 0,5 s di raffica libera; oltre, il tentativo non viene misurato
+# ('throttled'). Saltare un tentativo non falsa i successivi: il confronto e'
+# sempre con l'ultima impronta registrata, sul solo prefisso comune.
+PREFIX_SENT_COST_RATIO = 50.0
+PREFIX_SENT_BURST_SEC = 0.5
+
 log = logging.getLogger("nx.router")
 
 
@@ -421,7 +436,10 @@ class SessionMixin:
         if reg is None:
             reg = {}
             self._prefix_fp = reg
-        key = session_id if not unique else f"{session_id}\x1f{unique}"
+        key = session_id
+        if unique:
+            reg = lazy_dict(self, "_prefix_fp_sent").setdefault(session_id, {})
+            key = unique
         prev = reg.get(key)
         if prev is not None and (now - prev[2] > self._guard_sec()
                                  or not isinstance(prev[0], (bytes, bytearray))):
@@ -449,10 +467,33 @@ class SessionMixin:
                         hi = mid
                 idx = lo + 1
         reg[key] = (body, h_sys, now)
-        if len(reg) > SESSION_MAP_CAP:
+        if unique:
+            evict_oldest(reg, fingerprint_ts, PREFIX_SENT_DEPS_CAP)
+            sent = self._prefix_fp_sent
+            if len(sent) > PREFIX_SENT_SESS_CAP:
+                _last = lambda m: max((r[2] for r in m.values()), default=0.0)  # noqa: E731
+                drop_expired(sent, _last, now, self._guard_sec())
+                evict_oldest(sent, _last, PREFIX_SENT_SESS_CAP)
+        elif len(reg) > SESSION_MAP_CAP:
             drop_expired(reg, fingerprint_ts, now, self._guard_sec())
             evict_oldest(reg, fingerprint_ts)
         return reason, idx
+
+    def audit_prefix_sent(self, session_id: str | None, messages,
+                          unique: str | None) -> tuple[str, int | None]:
+        """`audit_prefix_ex` per (sessione, deployment) al PUNTO D'INVIO, con
+        tetto di costo (vedi `PREFIX_SENT_COST_RATIO`): 'throttled' se il
+        budget di tempo e' esaurito, 'skip' senza sessione o deployment."""
+        if not session_id or not unique:
+            return "skip", None
+        t0 = time.monotonic()
+        ready = max(getattr(self, "_prefix_sent_ready", 0.0), t0)
+        if ready - t0 > PREFIX_SENT_BURST_SEC:
+            return "throttled", None
+        res = self.audit_prefix_ex(session_id, messages, unique=unique)
+        self._prefix_sent_ready = ready + (
+            time.monotonic() - t0) * PREFIX_SENT_COST_RATIO
+        return res
 
     def _refresh_session(self, session_id: str, now: float | None = None) -> None:
         """Rinnova l'ownership di TUTTI i deployment ancora posseduti dalla
@@ -546,7 +587,28 @@ class SessionMixin:
         if self._dep_idle_age(unique, now) >= win:
             return False                           # deployment fermo: si presta
         hold = self._cache_ok().get(owner)
+        if not hold:
+            # Multi-worker: la sessione e' servita da un ALTRO worker, il
+            # suo detentore arriva replicato (`_note_holder`).
+            hold = lazy_dict(self, "_holder_seen").get(owner)
         return bool(hold and hold[0] == unique and (now - hold[1]) < win)
+
+    def _note_holder(self, session_id: str, unique: str) -> None:
+        """Detentore cache della sessione, REPLICATO fra i worker
+        (app/cluster.py): `_session_last_ok` resta per-sessione sul worker
+        che la serve, ma `_owner_keeps_dep` decide su stato indicizzato per
+        deployment e deve vedere lo stesso detentore su TUTTI i worker,
+        altrimenti ognuno conclude "proprietaria la mia sessione". Mappa a
+        parte (solo per quella guardia): non entra in holder/sticky/admin ne'
+        nello stato salvato."""
+        d = lazy_dict(self, "_holder_seen")
+        now = time.time()
+        d[session_id] = (unique, now)
+        if len(d) > 4096:
+            _ttl = self._guard_sec()
+            for k, (_u, ts) in list(d.items()):
+                if now - ts > _ttl:
+                    d.pop(k, None)
 
     def other_session_recent(self, unique: str) -> bool:
         """True se `unique` e' stato servito con successo da un'ALTRA
@@ -590,6 +652,7 @@ class SessionMixin:
             return
         d = self._cache_ok()
         d[session_id] = (unique, time.time())
+        self._note_holder(session_id, unique)
         if len(d) > 4096:
             _ttl = float(getattr(self.policy, "cache_holder_ttl_sec",
                                  3600) or 3600)
@@ -746,9 +809,12 @@ class SessionMixin:
     def prefix_fp_view(self, session_id: str | None = None) -> list[dict]:
         now = time.time()
         src = getattr(self, "_prefix_fp", None)
+        sent = getattr(self, "_prefix_fp_sent", None)
+        rows = [(str(s), "", rec) for s, rec in (src if isinstance(src, dict) else {}).items()]
+        rows += [(str(s), str(u), rec) for s, m in (sent if isinstance(sent, dict) else {}).items()
+                 for u, rec in m.items()]
         out: list[dict] = []
-        for sid, rec in (src if isinstance(src, dict) else {}).items():
-            sid, _sep, _dep = str(sid).partition("\x1f")
+        for sid, _dep, rec in rows:
             if session_id and sid != session_id:
                 continue
             try:

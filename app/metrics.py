@@ -188,6 +188,7 @@ declare("nx_json_sse_total", "provider")
 # --- Contatori incrementati senza declare(): senza nomi di label render()
 # emetteva "{}" per ogni serie -> serie identiche duplicate e label perse.
 declare("nx_cache_audit_total", "audit")
+declare("nx_cache_audit_sent_total", "audit")
 declare("nx_cache_hit_requests_total")
 declare("nx_chain_503_total", "reason")
 declare("nx_content_sanitized_total", "unique")

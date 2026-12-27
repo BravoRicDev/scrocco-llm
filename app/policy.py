@@ -772,6 +772,10 @@ class Policy:
     # posizione 0 (o ne inserisce uno) con "You are <modello upstream>...".
     # False = i `messages` del client passano intatti (system prompt incluso).
     inject_identity: bool = True
+    # Crescita del contesto cache-preserving: quando la richiesta sale a un
+    # gruppo dim piu' grande, la sessione resta sul deployment dove ha la
+    # cache calda finche' la sua finestra basta. False = pick normale.
+    ctx_growth_keep_dep: bool = True
     # Il fingerprint anonimo hasha solo i PRIMI N caratteri del system prompt:
     # molti agenti (Hermes) accodano timestamp/contesto variabile che
     # cambierebbe l'hash ad ogni turno. Troncare mantiene la sticky calda.
@@ -2199,6 +2203,7 @@ def _parse_concurrency_coalescing_and_sticky(p: Policy, raw: dict[str, Any]) -> 
     _set_int(p, raw, "key_soft_max_sec", minimum=10, maximum=86400)
     _set_bool(p, raw, "anon_session_fingerprint")
     _set_bool(p, raw, "inject_identity")
+    _set_bool(p, raw, "ctx_growth_keep_dep")
     _set_int(p, raw, "anon_session_fp_system_chars", minimum=0)
     _set_int(p, raw, "sticky_ttl_sec", minimum=1)
     _set_bool(p, raw, "sticky_handoff_same_family")

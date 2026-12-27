@@ -495,6 +495,36 @@ def remap_legacy_uniques(obj, mapping: dict):
     return obj
 
 
+_LEGACY_UNIQUE_RE = re.compile(r".+__.+__\d+\Z", re.S)
+
+
+def drop_legacy_uniques(obj, mapping: dict):
+    """Seconda meta' della migrazione (da chiamare DOPO `remap_legacy_uniques`):
+    scarta le voci rimaste col vecchio nome posizionale
+    `gruppo__modello__<cifre>` (chiavi di dict, valori stringa di dict,
+    elementi stringa di lista; ricorsivo). Sono righe che la mappa di OGGI non
+    sa piu' attribuire: lasciarle nello stato le farebbe cadere, a un boot
+    futuro, sulla chiave che avra' ereditato quell'indice. I nomi vivi (valori
+    di `mapping`) non vengono mai toccati. Senza mapping: nessun effetto."""
+    if not mapping:
+        return obj
+    live = set(mapping.values())
+
+    def _old(v) -> bool:
+        return (isinstance(v, str) and v not in live
+                and _LEGACY_UNIQUE_RE.match(v) is not None)
+
+    def _walk(o):
+        if isinstance(o, dict):
+            return {k: _walk(v) for k, v in o.items()
+                    if not _old(k) and not _old(v)}
+        if isinstance(o, list):
+            return [_walk(v) for v in o if not _old(v)]
+        return o
+
+    return _walk(obj)
+
+
 def _shuffle_rng(rows: list[list[str]]) -> random.Random:
     digest = hashlib.sha256("\x1e".join("\x1f".join(r) for r in rows).encode("utf-8")).hexdigest()
     return random.Random(digest)

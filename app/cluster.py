@@ -197,6 +197,9 @@ ROUTER_METHODS: tuple[str, ...] = (
     # SESSION-DEP GUARD: "quale sessione ha usato per ultima il dep" e'
     # indicizzata per deployment, quindi e' stato di TUTTE le sessioni
     "_note_dep_session", "note_session_activity",
+    # ...e il detentore cache che `_owner_keeps_dep` confronta con quella
+    # proprieta' (senza, ogni worker terrebbe la propria sessione)
+    "_note_holder",
     # lease di concorrenza per chiave
     "_lease_put", "_lease_drop",
     # comandi operatore (admin)

@@ -418,6 +418,10 @@ def inject_identity(data: dict, dep: dict, router=None) -> None:
         else:
             messages.insert(0, sys_msg)
         data["messages"] = messages
+    elif isinstance(data.get("messages"), list):
+        # lista NUOVA anche senza iniezione: i payload di canary/gare sono
+        # copie superficiali e non devono condividere la stessa lista.
+        data["messages"] = list(data["messages"])
     data["model"] = dep["unique"]
     extra = ""
     if router is not None:

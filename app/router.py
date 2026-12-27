@@ -5428,6 +5428,8 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
                 or self.is_draining(u)
                 or self._endpoint_quarantined(d)
                 or self._gemini_blocked(d)
+                or (getattr(self.policy, "circuit_breaker_enabled", True) and self._is_circuit_open(u))
+                or self._model_blocked(d)
                 or self.other_session_recent(u)
                 or self._is_demoted_dep(u, session_id, ctx, allow_slow=self._warm_allow_slow())
                 or not _dep_usable(d)

@@ -401,6 +401,11 @@ class CooldownMixin:
         if isinstance(_pf, dict):
             for s in [s for s, (_b, _y, t) in _pf.items() if now - t > _gttl]:
                 _pf.pop(s, None)
+        # ...e quelle per (sessione, deployment) del punto d'invio.
+        _ps = getattr(self, "_prefix_fp_sent", None)
+        if isinstance(_ps, dict):
+            for s in [s for s, m in _ps.items() if now - max((r[2] for r in m.values()), default=0.0) > _gttl]:
+                _ps.pop(s, None)
         # SOFT-PER-CHIAVE: hint scaduti (ttl x2) e blocchi oltre la scadenza.
         _kh = getattr(self, "_key_hints", None)
         if isinstance(_kh, dict):
@@ -495,11 +500,13 @@ class CooldownMixin:
         "_sticky_dep",
         "_session_group",
         "_session_last_ok",
+        "_holder_seen",
         "_session_deps",
         "_session_slow",
         "_session_slow_timer",
         "_ctx_frontier",
         "_prefix_fp",
+        "_prefix_fp_sent",
         "_session_compact",
         "_sess_ratio",
         "_sess_floor",
