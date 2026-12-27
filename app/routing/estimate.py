@@ -265,9 +265,13 @@ def configure_estimate(
     auto_enable: bool | None = None,
     auto_min_n: int | None = None,
     auto_max_delta_pct: float | None = None,
+    identity: bool | None = None,
 ) -> None:
     global _ESTIMATE_ADAPTIVE, _ESTIMATE_SHADOW, _ESTIMATE_AUTO_ALLOWED
     global _ESTIMATE_AUTO_MIN_N, _ESTIMATE_AUTO_MAX_DELTA_PCT, _ESTIMATE_AUTO_ON
+    global _INJECT_IDENTITY
+    if identity is not None:
+        _INJECT_IDENTITY = bool(identity)
     _ESTIMATE_ADAPTIVE = bool(adaptive)
     _ESTIMATE_SHADOW = bool(shadow)
     if auto_enable is not None:
@@ -389,23 +393,31 @@ def detect_hot_words(messages: Any, patterns: list[str] | None = None, window: i
     return False
 
 
+# Policy `inject_identity` (default True = storico): False lascia intatti i
+# `messages` del client (il system prompt in posizione 0 NON viene sostituito);
+# `model` viene comunque impostato sul deployment univoco.
+_INJECT_IDENTITY = True
+
+
 def inject_identity(data: dict, dep: dict, router=None) -> None:
     """Sostituisce/inserisce il system message d'identità e setta il modello univoco.
 
     Replica _select_and_inject() dell'hook: certezza del modello che risponde.
     Con router passato, arricchisce il log con l'EMA di latenza del deployment.
+    Con policy `inject_identity: false` i messaggi restano quelli del client.
     """
     real = dep["model"]
     sys_msg = {
         "role": "system",
         "content": (f"You are {real}. When the user asks which model you are, reply exactly: I am {real}."),
     }
-    messages = list(data.get("messages") or [])
-    if messages and messages[0].get("role") == "system":
-        messages[0] = sys_msg
-    else:
-        messages.insert(0, sys_msg)
-    data["messages"] = messages
+    if _INJECT_IDENTITY:
+        messages = list(data.get("messages") or [])
+        if messages and messages[0].get("role") == "system":
+            messages[0] = sys_msg
+        else:
+            messages.insert(0, sys_msg)
+        data["messages"] = messages
     data["model"] = dep["unique"]
     extra = ""
     if router is not None:

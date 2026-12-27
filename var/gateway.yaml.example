@@ -141,6 +141,12 @@ sticky_handoff_same_family: true
 # sticky e cache-aware. false = lascia la sessione anonima (storico).
 anon_session_fingerprint: true
 
+# Identita' del modello: il gateway sostituisce il system message in posizione
+# 0 (o ne inserisce uno in testa) con "You are <modello upstream>...", cosi' il
+# modello che risponde si dichiara correttamente. false = i `messages` del
+# client passano intatti (il suo system prompt in posizione 0 viene inoltrato).
+inject_identity: true
+
 # Il fingerprint anonimo considera solo i primi N caratteri del system prompt
 # (0 = tutto il prompt): evita che timestamp/dati di contesto accodati ad ogni
 # turno cambino l'id sessione, mantenendo sticky e prompt-cache calde.

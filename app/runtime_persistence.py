@@ -109,6 +109,7 @@ def apply_policy(pol) -> None:
         auto_enable=pol.estimate_adaptive_auto_enable,
         auto_min_n=pol.estimate_adaptive_auto_min_n,
         auto_max_delta_pct=pol.estimate_adaptive_auto_max_delta_pct,
+        identity=getattr(pol, "inject_identity", True),
     )
 
 

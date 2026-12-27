@@ -280,13 +280,23 @@ def _cached_tokens_of(u: dict) -> int | None:
     """Estrae i token di prompt serviti dalla cache (formati provider)."""
     if not isinstance(u, dict):
         return None
-    ptd = u.get("prompt_tokens_details")
-    if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
-        return int(ptd["cached_tokens"])
-    for k in ("cached_tokens", "prompt_cache_hit_tokens"):
+    # OpenAI chat / OpenAI Responses (dettagli annidati).
+    for dk in ("prompt_tokens_details", "input_tokens_details"):
+        ptd = u.get(dk)
+        if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
+            return int(ptd["cached_tokens"])
+    # forma piatta / DeepSeek / Anthropic.
+    for k in ("cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"):
         if u.get(k) is not None:
             return int(u[k])
     return None
+
+
+def _cache_creation_of(u: dict) -> int | None:
+    """Token di prompt SCRITTI in cache (Anthropic `cache_creation_input_tokens`)."""
+    if not isinstance(u, dict) or u.get("cache_creation_input_tokens") is None:
+        return None
+    return int(u["cache_creation_input_tokens"])
 
 
 def _usage_of(data) -> dict | None:
@@ -311,6 +321,9 @@ def _usage_of(data) -> dict | None:
         out["cached_tokens"] = _cached
         if _cached > 0:
             metrics.inc("nx_cache_hit_requests_total", ())
+    _ccreate = _cache_creation_of(u)
+    if _ccreate is not None:
+        out["cache_creation_tokens"] = _ccreate
     cost = u.get("cost")
     if isinstance(cost, dict):
         out["cost"] = cost.get("total_cost")

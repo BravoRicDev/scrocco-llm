@@ -109,6 +109,11 @@ Every field is optional; defaults live in `app/policy.py`. Groups:
 - **Warm / sessions**: `sticky_ttl`, `session_dep_guard_*`, `warm_pool_*`,
   `warm_refill_*`, `warm_borrow_*`, `warm_pick_fastest`,
   `anon_session_fingerprint`, `cache_aware_*`.
+- **Identita' del modello**: `inject_identity` (default `true`). Il gateway
+  sostituisce il system message in posizione 0 (o ne inserisce uno in testa)
+  con `You are <modello upstream>...`. Con `false` i `messages` del client
+  passano intatti (il suo system prompt in posizione 0 viene inoltrato) e resta
+  solo l'impostazione di `model` sul deployment scelto.
 - **Canary / hedge**: `canary_warm_last`, `go_preferred_models`,
   `stream_hedge_*`, `slow_race_*`, `slow_canary_after_ms`, `hunt_*`,
   `cold_spread_pct`. Il canary lento ha un timing **proprio**
@@ -189,7 +194,9 @@ Every field is optional; defaults live in `app/policy.py`. Groups:
   oltre il tetto `413` con `code: request_too_large`.
 - **Other**: `estimate_divisor`, adaptive tuning, `provider_models_ttl`,
   `strip_client_fields` (denylist di campi client-only non standard rimossi dal
-  body prima dell'invio, default `["fallback_models"]`),
+  body prima dell'invio, default `["fallback_models"]`; aggiungendo
+  `prompt_cache_key` si spegne anche la chiave di cache che il gateway genera
+  per sessione verso gli upstream in stile chat),
   `shutdown_drain`, `reputation_decay`, `adaptive_timeout_*`,
   `http_keepalive_pool`, `quirks`, `coalesce_cache_max`, `tool_repair_*`,
   `history_normalize_*`.

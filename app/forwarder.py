@@ -1172,6 +1172,94 @@ def strip_client_fields(body: dict, fields=None) -> int:
     return n
 
 
+# `prompt_cache_key` (OpenAI & compatibili): chiave che instrada le richieste
+# con lo stesso prefisso sulla stessa cache del provider (decisiva dietro i
+# bilanciatori multi-account). Il gateway ne genera una STABILE per sessione
+# (hash, nessun dato del client in chiaro) quando il client non la manda. Se un
+# deployment la rifiuta (4xx che cita il campo) il parametro viene disattivato
+# SOLO per quel deployment, in memoria (per processo), e la stessa richiesta
+# viene ritentata subito senza il campo.
+_PCK_FIELD = "prompt_cache_key"
+_PCK_DISABLED: set[str] = set()
+
+
+def prompt_cache_key_of(session: str | None) -> str | None:
+    """Chiave di cache deterministica derivata dalla sessione interna."""
+    if not session:
+        return None
+    return "scr_" + hashlib.sha256(
+        ("prompt_cache_key|" + str(session)).encode()).hexdigest()[:32]
+
+
+def apply_prompt_cache_key(body: dict, dep: dict,
+                           session: str | None) -> bool:
+    """Inietta `prompt_cache_key` nel body verso un upstream in stile chat.
+    Quella del client, se presente, resta. True = iniettata dal gateway."""
+    if not isinstance(body, dict) or body.get(_PCK_FIELD) is not None:
+        return False
+    if proto.style_of(dep) != proto.CHAT or is_gemini_deployment(dep):
+        # Google via /v1beta/openai rifiuta i campi sconosciuti (come `store`).
+        return False
+    if dep.get("unique") in _PCK_DISABLED:
+        return False
+    key = prompt_cache_key_of(session)
+    if not key:
+        return False
+    body[_PCK_FIELD] = key
+    return True
+
+
+def prompt_cache_key_rejected(dep: dict, status: int | None,
+                              detail: str | None) -> bool:
+    """True se l'errore upstream e' il rifiuto del campo `prompt_cache_key`
+    (4xx che lo cita: "Unrecognized request argument", "Unknown name",
+    "extra_forbidden" ...). Disattiva il parametro per QUEL deployment e lo
+    logga una sola volta."""
+    try:
+        st = abs(int(status or 0))
+    except (TypeError, ValueError):
+        return False
+    if not (400 <= st < 500) or _PCK_FIELD not in (detail or ""):
+        return False
+    u = dep.get("unique")
+    if u not in _PCK_DISABLED:
+        _PCK_DISABLED.add(u)
+        metrics.inc("nx_prompt_cache_key_total", ("disabled",))
+        log.warning("[prompt-cache-key] %s: campo rifiutato dal provider "
+                    "(HTTP %s) -> disattivato per questo deployment, ritento "
+                    "senza", u or "?", st)
+    return True
+
+
+def usage_cached_sse(chunk: bytes) -> bytes:
+    """Chunk SSE in stile chat: se `usage` dichiara i token cached solo in
+    un formato provider (`prompt_cache_hit_tokens`, `cache_read_input_tokens`,
+    `cached_tokens` piatto) aggiunge `prompt_tokens_details.cached_tokens`
+    (formato OpenAI). Best-effort: in ogni altro caso il chunk resta
+    byte-identico."""
+    if b'"usage"' not in chunk or b"prompt_tokens_details" in chunk or not (
+            b"prompt_cache_hit_tokens" in chunk
+            or b"cache_read_input_tokens" in chunk
+            or b'"cached_tokens"' in chunk):
+        return chunk
+    try:
+        lines = chunk.split(b"\n")
+        changed = False
+        for i, ln in enumerate(lines):
+            if not ln.startswith(b"data:") or b'"usage"' not in ln:
+                continue
+            obj = json.loads(ln[5:].strip())
+            if isinstance(obj, dict) and proto.usage_add_cached(
+                    obj.get("usage")):
+                lines[i] = b"data: " + json.dumps(
+                    obj, ensure_ascii=False,
+                    separators=(",", ":")).encode()
+                changed = True
+        return b"\n".join(lines) if changed else chunk
+    except Exception:
+        return chunk
+
+
 def strip_reasoning_fields(body: dict) -> int:
     """Rimuove i campi reasoning che il provider RIFIUTA (es. Cloudflare
     "reasoning_content is unsupported"): il contenuto del modello resta
@@ -4864,9 +4952,13 @@ truncation_hook=None,
         """
         body = dict(payload)
         body["model"] = dep["model"]
+        # PRIMA di strip_client_fields: la denylist di policy vale anche per
+        # la chiave generata dal gateway (interruttore globale).
+        _pck = apply_prompt_cache_key(body, dep, session)
         if strip_client_fields(body):
             log.info("[sanitize] %s: rimossi campi client non standard",
                      dep.get("unique", "?"))
+        _pck = _pck and _PCK_FIELD in body
         _cs = apply_content_string(body, dep)
         if _cs:
             metrics.inc("nx_content_string_total", ("applied",))
@@ -4925,6 +5017,25 @@ truncation_hook=None,
             raise UpstreamError(None, f"upstream timeout: {exc}") from exc
         except httpx.HTTPError as exc:
             raise UpstreamError(None, f"upstream connection error: {exc}") from exc
+
+        # `prompt_cache_key` (generata dal gateway) rifiutata: disattivata per
+        # questo deployment, STESSA richiesta ritentata una volta senza.
+        if _pck and 400 <= resp.status_code < 500 and prompt_cache_key_rejected(
+                dep, resp.status_code,
+                (await _safe_aread(resp)).decode(errors="replace")):
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+            _up.pop(_PCK_FIELD, None)
+            try:
+                req = _cli.build_request("POST", url, json=_up, headers=headers,
+                                         **_timeout_kw(dep, ctx_est))
+                resp = await _cli.send(req, stream=True)
+            except httpx.TimeoutException as exc:
+                raise UpstreamError(None, f"upstream timeout: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise UpstreamError(None, f"upstream connection error: {exc}") from exc
 
         if resp.status_code in RETRYABLE_STATUS:
             raw = (await _safe_aread(resp)).decode(errors="replace")[:500]
@@ -5018,6 +5129,8 @@ truncation_hook=None,
                         while b"\n" in buf:
                             line, buf = buf.split(b"\n", 1)
                             _capture_sigs_from_sse(line)
+                    if _style == proto.CHAT:
+                        chunk = usage_cached_sse(chunk)
                     yield chunk
             finally:
                 await resp.aclose()
@@ -5114,9 +5227,13 @@ truncation_hook=None,
         """Richiesta NON streaming: risposta JSON completa."""
         body = dict(payload)
         body["model"] = dep["model"]
+        # PRIMA di strip_client_fields: la denylist di policy vale anche per
+        # la chiave generata dal gateway (interruttore globale).
+        _pck = apply_prompt_cache_key(body, dep, session)
         if strip_client_fields(body):
             log.info("[sanitize] %s: rimossi campi client non standard",
                      dep.get("unique", "?"))
+        _pck = _pck and _PCK_FIELD in body
         # stream_options vale solo in streaming: alcuni provider (opencode
         # zen / Console Go) rifiutano con 400 "stream_options should be set
         # along with stream = true" se arriva su una richiesta non-stream.
@@ -5167,6 +5284,19 @@ truncation_hook=None,
         except httpx.HTTPError as exc:
             raise UpstreamError(None, f"upstream connection error: {exc}") from exc
 
+        # `prompt_cache_key` (generata dal gateway) rifiutata: disattivata per
+        # questo deployment, STESSA richiesta ritentata una volta senza.
+        if _pck and 400 <= resp.status_code < 500 and prompt_cache_key_rejected(
+                dep, resp.status_code, resp.text):
+            _up.pop(_PCK_FIELD, None)
+            try:
+                resp = await self._client_for(url, dep.get("api_key", "")).post(
+                    url, json=_up, headers=headers, **_timeout_kw(dep, ctx_est))
+            except httpx.TimeoutException as exc:
+                raise UpstreamError(None, f"upstream timeout: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise UpstreamError(None, f"upstream connection error: {exc}") from exc
+
         if resp.status_code >= 400:
             rl = _rate_limits_from(resp)
             _emit_rate_hint(dep.get("unique"), rl, rate_hook)
@@ -5187,6 +5317,9 @@ truncation_hook=None,
             log.debug("[thought_sig-capture] non-streaming capture, sigs_stored=%d", len(THOUGHT_SIGS))
         if _style != proto.CHAT:
             data = proto.translate_response(_style, data, dep, req=body)
+        elif isinstance(data, dict):
+            # token cached in formato provider -> anche in formato OpenAI.
+            proto.usage_add_cached(data.get("usage"))
         return data
 
     async def call_images(self, dep: dict, payload: dict, *,
