@@ -130,6 +130,64 @@ def _parts_to_text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+# ------------------------------------------------------------- usage cached
+def cached_tokens_of(u: Any) -> int | None:
+    """Token di prompt serviti dalla cache, da TUTTI i formati noti:
+    OpenAI chat (`prompt_tokens_details.cached_tokens`), OpenAI Responses
+    (`input_tokens_details.cached_tokens`), DeepSeek
+    (`prompt_cache_hit_tokens`), Anthropic (`cache_read_input_tokens`) e la
+    forma piatta `cached_tokens`. None = il provider non lo dichiara."""
+    if not isinstance(u, dict):
+        return None
+    try:
+        for dk in ("prompt_tokens_details", "input_tokens_details"):
+            d = u.get(dk)
+            if isinstance(d, dict) and d.get("cached_tokens") is not None:
+                return int(d["cached_tokens"])
+        for k in ("cached_tokens", "prompt_cache_hit_tokens",
+                  "cache_read_input_tokens"):
+            if u.get(k) is not None:
+                return int(u[k])
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def usage_add_cached(u: Any) -> bool:
+    """Porta i token cached nel formato OpenAI verso il client:
+    aggiunge `prompt_tokens_details.cached_tokens` a un usage che li dichiara
+    solo in un formato provider. Non tocca gli altri campi ne' un valore gia'
+    presente. True = usage modificato (in place)."""
+    if not isinstance(u, dict):
+        return False
+    d = u.get("prompt_tokens_details")
+    if isinstance(d, dict) and d.get("cached_tokens") is not None:
+        return False
+    if d is not None and not isinstance(d, dict):
+        return False
+    c = cached_tokens_of(u)
+    if c is None:
+        return False
+    u["prompt_tokens_details"] = {**(d or {}), "cached_tokens": c}
+    return True
+
+
+def _anthropic_usage(u: dict) -> dict:
+    """usage Anthropic -> OpenAI. `input_tokens` Anthropic ESCLUDE i token
+    letti/scritti in cache: `prompt_tokens` OpenAI li include."""
+    it = int(u.get("input_tokens") or 0)
+    ot = int(u.get("output_tokens") or 0)
+    cr, cc = u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens")
+    pt = it + int(cr or 0) + int(cc or 0)
+    usage: dict[str, Any] = {"prompt_tokens": pt, "completion_tokens": ot,
+                             "total_tokens": pt + ot}
+    if cr is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": int(cr)}
+    if cc is not None:
+        usage["cache_creation_input_tokens"] = int(cc)
+    return usage
+
+
 # ================================================================ RESPONSES
 def _reasoning_from_body(body: dict) -> str | None:
     """Effort normalizzato dal body chat (apply_effort_policy lo ha gia'
@@ -274,11 +332,85 @@ def responses_to_chat(obj: dict, dep: dict) -> dict:
         ot = int(u.get("output_tokens") or 0)
         usage = {"prompt_tokens": it, "completion_tokens": ot,
                  "total_tokens": it + ot}
+        _c = cached_tokens_of(u)
+        if _c is not None:
+            usage["prompt_tokens_details"] = {"cached_tokens": _c}
     return _chat_obj(obj.get("id"), obj.get("model") or dep.get("model"),
                      obj.get("created_at") or _now(), msg, finish, usage)
 
 
 # ================================================================ MESSAGES
+# PROMPT CACHING Anthropic: senza un marcatore `cache_control` Anthropic non
+# mette in cache NULLA. (a) Quello del client (su parti di contenuto, messaggi
+# o tool, forma OpenRouter/LiteLLM) viene inoltrato; (b) se il client non ne
+# manda, il gateway ne mette UNO sull'ultimo blocco stabile (system, altrimenti
+# l'ultimo tool) e solo verso deployment Anthropic. Massimo 4 breakpoint.
+_CACHE_BREAKPOINTS_MAX = 4
+_CACHE_EPHEMERAL = {"type": "ephemeral"}
+
+
+def _cache_control_of(obj: Any) -> dict | None:
+    cc = obj.get("cache_control") if isinstance(obj, dict) else None
+    return dict(cc) if isinstance(cc, dict) and cc.get("type") else None
+
+
+def _last_cache_control(m: dict) -> dict | None:
+    """`cache_control` del messaggio, altrimenti l'ultimo delle sue parti."""
+    cc = _cache_control_of(m)
+    if cc is None and isinstance(m.get("content"), list):
+        for p in m["content"]:
+            cc = _cache_control_of(p) or cc
+    return cc
+
+
+def _mark_last_block(blocks: Any, cc: dict | None) -> bool:
+    """Mette `cache_control` sull'ultimo blocco (mai su un testo vuoto:
+    Anthropic lo rifiuta). True = marcato."""
+    if not cc or not isinstance(blocks, list) or not blocks:
+        return False
+    b = blocks[-1]
+    if not isinstance(b, dict) or (b.get("type") == "text"
+                                   and not b.get("text")):
+        return False
+    b.setdefault("cache_control", cc)
+    return True
+
+
+def _is_anthropic_dep(dep: dict) -> bool:
+    return ("anthropic" in str(dep.get("api_base") or "").lower()
+            or "claude" in str(dep.get("model") or "").lower())
+
+
+def _system_blocks(units: list[tuple[str, dict | None]]) -> list[dict]:
+    """Unita' (testo, cache_control) -> blocchi `system`: il testo si
+    accumula fino a un breakpoint, cosi' la concatenazione resta identica."""
+    blocks: list[dict] = []
+    acc = ""
+    for text, cc in units:
+        acc += text
+        if cc and acc.strip():
+            blocks.append({"type": "text", "text": acc, "cache_control": cc})
+            acc = ""
+    if acc:
+        blocks.append({"type": "text", "text": acc})
+    return blocks
+
+
+def _cap_cache_breakpoints(out: dict) -> None:
+    """Anthropic accetta al massimo 4 `cache_control`: restano gli ULTIMI
+    (coprono il prefisso piu' lungo), gli altri vengono tolti."""
+    holders: list[dict] = [t for t in (out.get("tools") or [])
+                           if "cache_control" in t]
+    if isinstance(out.get("system"), list):
+        holders += [b for b in out["system"] if "cache_control" in b]
+    for m in out.get("messages") or []:
+        if isinstance(m.get("content"), list):
+            holders += [b for b in m["content"]
+                        if isinstance(b, dict) and "cache_control" in b]
+    for h in holders[:max(0, len(holders) - _CACHE_BREAKPOINTS_MAX)]:
+        h.pop("cache_control", None)
+
+
 def _anthropic_tool_content(content: Any) -> Any:
     if isinstance(content, str):
         return content
@@ -294,11 +426,14 @@ def _anthropic_tool_content(content: Any) -> Any:
                 if sp:
                     blocks.append({"type": "image", "source": {
                         "type": "base64", "media_type": sp[0], "data": sp[1]}})
+                    _mark_last_block(blocks, _cache_control_of(p))
                 elif url:
                     blocks.append({"type": "image", "source": {
                         "type": "url", "url": url}})
+                    _mark_last_block(blocks, _cache_control_of(p))
             elif p.get("type") in ("text", "input_text"):
                 blocks.append({"type": "text", "text": p.get("text") or ""})
+                _mark_last_block(blocks, _cache_control_of(p))
         return blocks
     return _parts_to_text(content)
 
@@ -307,19 +442,37 @@ def chat_to_messages(body: dict, dep: dict) -> dict:
     """OpenAI Chat Completions -> Anthropic Messages (/messages)."""
     out: dict[str, Any] = {"model": dep.get("model") or body.get("model")}
     system_parts: list[str] = []
+    system_units: list[tuple[str, dict | None]] = []
+    client_cc = False        # il client ha messo almeno un cache_control
     msgs: list[dict] = []
     for m in (body.get("messages") or []):
         if not isinstance(m, dict):
             continue
         role = m.get("role")
         if role == "system":
-            system_parts.append(_parts_to_text(m.get("content")))
+            _st = _parts_to_text(m.get("content"))
+            system_parts.append(_st)
+            if _st:
+                _sep = "\n\n" if any(u[0] for u in system_units) else ""
+                if isinstance(m.get("content"), list) and any(
+                        _cache_control_of(p) for p in m["content"]):
+                    _units = [(_parts_to_text([p]), _cache_control_of(p))
+                              for p in m["content"]]
+                    if _cache_control_of(m):
+                        _units.append(("", _cache_control_of(m)))
+                else:
+                    _units = [(_st, _cache_control_of(m))]
+                _units[0] = (_sep + _units[0][0], _units[0][1])
+                system_units.extend(_units)
+                client_cc = client_cc or any(u[1] for u in _units)
             continue
         if role == "tool":
             msgs.append({"role": "user", "content": [{
                 "type": "tool_result",
                 "tool_use_id": m.get("tool_call_id") or "",
                 "content": _parts_to_text(m.get("content"))}]})
+            client_cc = _mark_last_block(
+                msgs[-1]["content"], _last_cache_control(m)) or client_cc
             continue
         if role == "assistant":
             blocks: list[dict] = []
@@ -335,14 +488,24 @@ def chat_to_messages(body: dict, dep: dict) -> dict:
                     inp = {}
                 blocks.append({"type": "tool_use", "id": tc.get("id") or "",
                                "name": fn.get("name") or "", "input": inp})
+            client_cc = _mark_last_block(
+                blocks, _last_cache_control(m)) or client_cc
             msgs.append({"role": "assistant", "content": blocks or [
                 {"type": "text", "text": ""}]})
             continue
         # user
-        msgs.append({"role": "user",
-                     "content": _anthropic_tool_content(m.get("content"))})
+        _uc = _anthropic_tool_content(m.get("content"))
+        _ucc = _cache_control_of(m)
+        if _ucc and isinstance(_uc, str) and _uc:
+            _uc = [{"type": "text", "text": _uc}]
+        if isinstance(_uc, list):
+            _mark_last_block(_uc, _ucc)
+            client_cc = client_cc or any("cache_control" in b for b in _uc)
+        msgs.append({"role": "user", "content": _uc})
     if system_parts:
         out["system"] = "\n\n".join(s for s in system_parts if s)
+        if any(u[1] for u in system_units):
+            out["system"] = _system_blocks(system_units)
     out["messages"] = _merge_consecutive(msgs)
     tools = []
     for t in (body.get("tools") or []):
@@ -353,8 +516,24 @@ def chat_to_messages(body: dict, dep: dict) -> dict:
                       "description": fn.get("description") or "",
                       "input_schema": fn.get("parameters") or {
                           "type": "object", "properties": {}}})
+        _tcc = _cache_control_of(t) or _cache_control_of(fn)
+        if _tcc:
+            tools[-1]["cache_control"] = _tcc
+            client_cc = True
     if tools:
         out["tools"] = tools
+    if client_cc:
+        _cap_cache_breakpoints(out)
+    elif _is_anthropic_dep(dep):
+        # Nessun marcatore dal client: UNO automatico sull'ultimo blocco
+        # stabile. `system` segue i tool nel prefisso Anthropic, quindi un
+        # breakpoint li' copre anche i tool.
+        if out.get("system"):
+            out["system"] = [{"type": "text", "text": out["system"],
+                              "cache_control": dict(_CACHE_EPHEMERAL)}]
+        elif tools:
+            tools[-1]["cache_control"] = dict(_CACHE_EPHEMERAL)
+    if tools:
         tc = body.get("tool_choice")
         if tc == "auto" or tc is None:
             pass
@@ -442,10 +621,7 @@ def messages_to_chat(obj: dict, dep: dict) -> dict:
     u = obj.get("usage") or {}
     usage = None
     if u:
-        it = int(u.get("input_tokens") or 0)
-        ot = int(u.get("output_tokens") or 0)
-        usage = {"prompt_tokens": it, "completion_tokens": ot,
-                 "total_tokens": it + ot}
+        usage = _anthropic_usage(u)
     return _chat_obj(obj.get("id"), obj.get("model") or dep.get("model"),
                      _now(), msg, finish, usage)
 
@@ -1325,8 +1501,12 @@ def _resp_usage(u: dict) -> dict | None:
         return None
     it = int(u.get("input_tokens") or 0)
     ot = int(u.get("output_tokens") or 0)
-    return {"prompt_tokens": it, "completion_tokens": ot,
-            "total_tokens": it + ot}
+    out = {"prompt_tokens": it, "completion_tokens": ot,
+           "total_tokens": it + ot}
+    _c = cached_tokens_of(u)
+    if _c is not None:
+        out["prompt_tokens_details"] = {"cached_tokens": _c}
+    return out
 
 
 async def _stream_responses(source: AsyncIterator[bytes],
@@ -1393,7 +1573,7 @@ async def _stream_messages(source: AsyncIterator[bytes],
             st.model = m.get("model") or st.model
             u = m.get("usage") or {}
             if u:
-                st.usage = {"prompt_tokens": int(u.get("input_tokens") or 0),
+                st.usage = {**_anthropic_usage(u),
                             "completion_tokens": 0, "total_tokens": 0}
         elif t == "content_block_start":
             cb = ev.get("content_block") or {}

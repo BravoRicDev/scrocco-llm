@@ -18,7 +18,7 @@ import time
 from . import forwarder as fwd
 from . import metrics
 from . import state as gw_state
-from .chat_helpers import _cached_tokens_of, _emit_summary, _note_fb_refund
+from .chat_helpers import _cache_creation_of, _cached_tokens_of, _emit_summary, _note_fb_refund
 from .fakecall import TemplateTokenStripper
 from .forwarder import StreamLoopDetected, _client_max_tokens, _length_truncated_should_fail
 from .router import _prompt_chars
@@ -183,28 +183,35 @@ class _ClientRelay:
             self.seen_done = True
         if b'data: {"error"' in chunk:
             self.seen_error = True
-        if self.usage_final is None and b'"usage"' in chunk and self.chunks > 1:  # parse best-effort del chunk usage
+        # Piu' chunk usage nello stesso stream (es. uno parziale e uno finale
+        # coi dettagli di cache): si fondono, campo per campo vince l'ULTIMO
+        # (un chunk successivo senza dettagli non cancella i cached gia' letti).
+        if b'"usage"' in chunk and self.chunks > 1:  # parse best-effort del chunk usage
             try:
-                line = next((ln for ln in chunk.split(b"\n") if ln.startswith(b"data:") and b'"usage"' in ln), None)
-                if line:
+                for line in (ln for ln in chunk.split(b"\n") if ln.startswith(b"data:") and b'"usage"' in ln):
                     obj = json.loads(line[5:].strip())
                     u = obj.get("usage")
                     if isinstance(u, dict):
-                        self.usage_final = {
+                        _prev = self.usage_final
+                        _new = {
                             k: u[k]
                             for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                             if u.get(k) is not None
                         }
                         _cached = _cached_tokens_of(u)
                         if _cached is not None:
-                            self.usage_final["cached_tokens"] = _cached
-                            if _cached > 0:
+                            _new["cached_tokens"] = _cached
+                            if _cached > 0 and not (_prev or {}).get("cached_tokens"):
                                 metrics.inc("nx_cache_hit_requests_total", ())
+                        _ccreate = _cache_creation_of(u)
+                        if _ccreate is not None:
+                            _new["cache_creation_tokens"] = _ccreate
                         c = u.get("cost")
                         if isinstance(c, dict):
-                            self.usage_final["cost"] = c.get("total_cost")
+                            _new["cost"] = c.get("total_cost")
                         elif c is not None:
-                            self.usage_final["cost"] = c
+                            _new["cost"] = c
+                        self.usage_final = {**(_prev or {}), **_new}
             except Exception:
                 pass
         # F14: calibrazione closed-loop dell'estimator col prompt_tokens
