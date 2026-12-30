@@ -924,6 +924,9 @@ class GatewayConfig:
             self._build_profile(pname, by_profile[pname])
 
     def _build_profile(self, pname: str, deps: list[dict]) -> None:
+        # I gruppi gia' presenti sono di ALTRI profili: i gruppi alias di
+        # questo profilo devono nascere solo da quelli creati qui sotto.
+        groups_before = set(self.groups)
         # ---- partizione dei MONDI: testo/ingest vs GENERAZIONE ----
         # REGOLA ANTI-CONTAMINAZIONE: una riga con token *_gen (image_gen/
         # video_gen) partecipa SOLO ai bucket del/dai domini di generazione.
@@ -1111,9 +1114,9 @@ class GatewayConfig:
         # sticky, media-defer e il fallback_after del mondo. I gruppi alias
         # NON entrano nelle catene di default (self.chains / chains_cap):
         # restano un percorso esplicito, non cambiano il routing normale.
-        self._build_alias_groups(pname, dims_sorted)
+        self._build_alias_groups(pname, set(self.groups) - groups_before)
 
-    def _build_alias_groups(self, pname: str, dims_sorted: list[int]) -> None:
+    def _build_alias_groups(self, pname: str, own_groups: set[str]) -> None:
         """Costruisce i gruppi alias per il profilo `pname`.
 
         Per ogni alias noto e ogni capacita' presente tra le sue righe crea:
@@ -1127,6 +1130,8 @@ class GatewayConfig:
         # unique -> dep dict, per riusare le stesse istanze.
         by_unique: dict[str, dict] = {}
         for _g, _deps in self.groups.items():
+            if _g not in own_groups:
+                continue
             for d in _deps:
                 by_unique.setdefault(d["unique"], d)
         if not by_unique:
@@ -1218,7 +1223,15 @@ class GatewayConfig:
                if any(g.startswith(base) for g in groups)]
         return sorted(out)
 
-    def alias_target(self, name: str, cap: str | None = None) -> str | None:
+    def alias_groups_for(self, name: str, pname: str | None = None) -> set[str]:
+        """Gruppi-alias di `name`, limitati al profilo `pname` se dato."""
+        groups = self.alias_groups.get(name) or set()
+        if not pname:
+            return set(groups)
+        base = f"{self.proxy_prefix}{pname}-{name}"
+        return {g for g in groups if g == base or g.startswith(f"{base}-")}
+
+    def alias_target(self, name: str, cap: str | None = None, pname: str | None = None) -> str | None:
         """Risolve un nome alias nel gruppo destinazione.
 
         Ritorna il nome del gruppo (primario) dell'alias, preferendo la
@@ -1226,7 +1239,7 @@ class GatewayConfig:
         usa il gruppo testo. None se l'alias non esiste o non ha un gruppo
         per quella capacità (il chiamante prosegue col routing normale).
         """
-        groups = self.alias_groups.get(name)
+        groups = self.alias_groups_for(name, pname)
         if not groups:
             return None
         want = f"{cap}" if cap else None

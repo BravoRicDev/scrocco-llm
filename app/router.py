@@ -3692,11 +3692,11 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         self._note_session_group(session_id, target)
         return target
 
-    def _alias_group(self, alias: str, need: frozenset[str] | None) -> str | None:
+    def _alias_group(self, alias: str, need: frozenset[str] | None, pname: str | None = None) -> str | None:
         """Gruppo-alias per la capacita' richiesta (o testo se `need` e'
         vuoto/text). None se l'alias non ha un gruppo per quella capacita'."""
         cfg = self.config
-        groups = cfg.alias_groups.get(alias)
+        groups = cfg.alias_groups_for(alias, pname)
         if not groups:
             return None
         # Priorita' di scelta della cap quando il need ne contiene piu' di una:
@@ -3715,7 +3715,7 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
             return None
         if cap is None:
             return None
-        return cfg.alias_target(alias, cap)
+        return cfg.alias_target(alias, cap, pname)
 
     def _resolve_alias_name(
         self, requested: str, need: frozenset[str] | None, session_id: str | None, profile: str | None
@@ -3732,10 +3732,9 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         for p in profs:
             if not p:
                 continue
-            base = f"{cfg.proxy_prefix}{p}-"
-            if not any(g.startswith(base) for g in cfg.alias_groups[requested]):
+            if not cfg.alias_groups_for(requested, p):
                 continue
-            tgt = self._alias_group(requested, need)
+            tgt = self._alias_group(requested, need, p)
             if tgt is not None:
                 log.info("[alias] %s -> %s (nudo, profilo=%s)", requested, tgt, p)
                 self._note_session_group(session_id, tgt)
@@ -3780,7 +3779,7 @@ class Router(WarmMixin, CanaryMixin, SessionMixin, CircuitBreakerMixin, UsageMix
         # Forme accettate: nome nudo (`gemini`) o nome del gruppo-alias
         # (`scrocco-llm-fissone-gemini`), che e' quello esposto in whitelist.
         if requested in cfg.alias_groups:
-            _tgt = self._alias_group(requested, need)
+            _tgt = self._alias_group(requested, need, profile)
             if _tgt is not None:
                 log.info("[alias] %s -> %s", requested, _tgt)
                 self._note_session_group(session_id, _tgt)
