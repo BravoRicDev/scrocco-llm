@@ -110,8 +110,8 @@ Every field is optional; defaults live in `app/policy.py`. Groups:
   `warm_refill_*`, `warm_borrow_*`, `warm_pick_fastest`,
   `anon_session_fingerprint`, `cache_aware_*`.
 - **Identita' del modello**: `inject_identity` (default `true`). Il gateway
-  sostituisce il system message in posizione 0 (o ne inserisce uno in testa)
-  con `You are <modello upstream>...`. Con `false` i `messages` del client
+  antepone `You are <modello upstream>...` al system message in posizione 0,
+  senza perderne il testo (se manca, ne inserisce uno in testa). Con `false` i `messages` del client
   passano intatti (il suo system prompt in posizione 0 viene inoltrato) e resta
   solo l'impostazione di `model` sul deployment scelto.
 - **Crescita del contesto**: `ctx_growth_keep_dep` (default `true`). Quando il

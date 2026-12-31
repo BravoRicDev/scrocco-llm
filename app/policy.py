@@ -768,8 +768,8 @@ class Policy:
     # conversazione, cosi' anche client come Hermes ottengono sticky/cache.
     # False = lascia la sessione anonima (comportamento storico).
     anon_session_fingerprint: bool = True
-    # Identita' del modello: il gateway SOSTITUISCE il system message in
-    # posizione 0 (o ne inserisce uno) con "You are <modello upstream>...".
+    # Identita' del modello: il gateway ANTEPONE "You are <modello upstream>..."
+    # al system message in posizione 0 (se manca, ne inserisce uno).
     # False = i `messages` del client passano intatti (system prompt incluso).
     inject_identity: bool = True
     # Crescita del contesto cache-preserving: quando la richiesta sale a un
