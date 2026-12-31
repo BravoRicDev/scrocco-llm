@@ -7,6 +7,7 @@ condiviso del cluster di stima.
 
 from __future__ import annotations
 
+import re
 import json
 import logging
 from dataclasses import dataclass, field
@@ -399,25 +400,43 @@ def detect_hot_words(messages: Any, patterns: list[str] | None = None, window: i
 _INJECT_IDENTITY = True
 
 
+_IDENTITY_RE = re.compile(
+    r"\AYou are (?P<m>.+?)\. When the user asks which model you are, "
+    r"reply exactly: I am (?P=m)\.(?:\n\n|\Z)")
+
+
+def _prepend_identity(messages: list, identity: str) -> list:
+    """Mette l'identità IN TESTA al system del client, senza perderne il testo.
+
+    Idempotente: l'identità di un tentativo precedente (altro modello, dopo un
+    fallback) viene sostituita, non accumulata. Non muta i dict originali.
+    """
+    first = messages[0] if messages else None
+    if not (isinstance(first, dict) and first.get("role") in ("system", "developer")):
+        return [{"role": "system", "content": identity}, *messages]
+    content = first.get("content")
+    if isinstance(content, list):
+        parts = list(content)
+        if parts and isinstance(parts[0], dict) and _IDENTITY_RE.match(str(parts[0].get("text") or "")):
+            parts = parts[1:]
+        content = [{"type": "text", "text": identity + "\n\n"}, *parts]
+    else:
+        own = _IDENTITY_RE.sub("", str(content or ""), count=1)
+        content = f"{identity}\n\n{own}" if own else identity
+    return [{**first, "content": content}, *messages[1:]]
+
+
 def inject_identity(data: dict, dep: dict, router=None) -> None:
-    """Sostituisce/inserisce il system message d'identità e setta il modello univoco.
+    """Antepone l'identità al system del client e setta il modello univoco.
 
     Replica _select_and_inject() dell'hook: certezza del modello che risponde.
     Con router passato, arricchisce il log con l'EMA di latenza del deployment.
     Con policy `inject_identity: false` i messaggi restano quelli del client.
     """
     real = dep["model"]
-    sys_msg = {
-        "role": "system",
-        "content": (f"You are {real}. When the user asks which model you are, reply exactly: I am {real}."),
-    }
+    identity = f"You are {real}. When the user asks which model you are, reply exactly: I am {real}."
     if _INJECT_IDENTITY:
-        messages = list(data.get("messages") or [])
-        if messages and messages[0].get("role") == "system":
-            messages[0] = sys_msg
-        else:
-            messages.insert(0, sys_msg)
-        data["messages"] = messages
+        data["messages"] = _prepend_identity(list(data.get("messages") or []), identity)
     elif isinstance(data.get("messages"), list):
         # lista NUOVA anche senza iniezione: i payload di canary/gare sono
         # copie superficiali e non devono condividere la stessa lista.

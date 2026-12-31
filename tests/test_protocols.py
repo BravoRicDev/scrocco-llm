@@ -484,3 +484,15 @@ def test_chat_obj_to_sse_includes_reasoning():
     objs = _events(b"".join(P.chat_obj_to_sse(obj)))
     deltas = [o["choices"][0]["delta"] for o in objs if o.get("choices")]
     assert {"reasoning_content": "why"} in deltas
+
+
+def test_chat_to_messages_claude5_niente_sampling_e_thinking_adaptive():
+    dep = {"model": "claude-sonnet-5-6", "api_base": "https://api.anthropic.com/v1"}
+    body = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0.7,
+            "top_p": 0.95, "max_tokens": 8000}
+    out = P.chat_to_messages(body, dep)
+    assert "temperature" not in out and "top_p" not in out and "thinking" not in out
+    out = P.chat_to_messages({**body, "reasoning_effort": "high"}, dep)
+    assert out["thinking"] == {"type": "adaptive"}
+    assert out["output_config"] == {"effort": "high"}
+    assert "temperature" not in out and "top_p" not in out

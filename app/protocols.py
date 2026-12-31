@@ -448,6 +448,15 @@ def _anthropic_tool_content(content: Any) -> Any:
     return _parts_to_text(content)
 
 
+# Modelli Claude 5.x: rifiutano temperature/top_p/top_k (400) e il thinking
+# "enabled" con budget; accettano solo "adaptive" + output_config.effort.
+_ADAPTIVE_ONLY_RE = re.compile(r"claude-(?:sonnet|opus|haiku|fable)-5(?!\d)")
+
+
+def _is_adaptive_only(dep: dict) -> bool:
+    return bool(_ADAPTIVE_ONLY_RE.search(str(dep.get("model") or "").lower()))
+
+
 def chat_to_messages(body: dict, dep: dict) -> dict:
     """OpenAI Chat Completions -> Anthropic Messages (/messages)."""
     out: dict[str, Any] = {"model": dep.get("model") or body.get("model")}
@@ -558,16 +567,21 @@ def chat_to_messages(body: dict, dep: dict) -> dict:
     out["max_tokens"] = int(body.get("max_completion_tokens")
                             or body.get("max_tokens") or 4096)
     eff = _reasoning_from_body(body)
-    if eff and out["max_tokens"] > 1024:
+    adaptive_only = _is_adaptive_only(dep)
+    if eff and adaptive_only:
+        out["thinking"] = {"type": "adaptive"}
+        out["output_config"] = {"effort": eff}
+    elif eff and out["max_tokens"] > 1024:
         # Anthropic con thinking attivo RIFIUTA temperature/top_p != 1:
         # l'effort (scelta esplicita del client) vince e non li copiamo;
         # il budget deve restare STRETTO sotto max_tokens.
         budget = min(_THINK_BUDGET.get(eff, 4096), out["max_tokens"] - 1)
         out["thinking"] = {"type": "enabled", "budget_tokens": max(1024, budget)}
-    if body.get("temperature") is not None and "thinking" not in out:
-        out["temperature"] = body["temperature"]
-    if body.get("top_p") is not None and "thinking" not in out:
-        out["top_p"] = body["top_p"]
+    if not adaptive_only and "thinking" not in out:
+        if body.get("temperature") is not None:
+            out["temperature"] = body["temperature"]
+        if body.get("top_p") is not None:
+            out["top_p"] = body["top_p"]
     stop = body.get("stop")
     if isinstance(stop, str):
         out["stop_sequences"] = [stop]

@@ -448,12 +448,23 @@ def _cfg_identity(value):
                          shadow=E._ESTIMATE_SHADOW, identity=value)
 
 
-def test_inject_identity_default_sostituisce_il_system():
+def test_inject_identity_default_antepone_al_system():
     data = {"messages": [{"role": "system", "content": "mio"},
                          {"role": "user", "content": "ciao"}]}
     E.inject_identity(data, _dep())
-    assert data["messages"][0]["content"].startswith("You are m.")
+    head = data["messages"][0]["content"]
+    assert head.startswith("You are m.") and head.endswith("\n\nmio")
     assert data["model"] == "g__m__0"
+    # fallback su un altro modello: l'identita' si sostituisce, non si accumula
+    E.inject_identity(data, {**_dep(), "model": "claude-x.1"})
+    E.inject_identity(data, _dep())
+    assert data["messages"][0]["content"] == head
+    parts = [{"type": "text", "text": "mio", "cache_control": {"type": "ephemeral"}}]
+    lista = {"messages": [{"role": "system", "content": parts}]}
+    E.inject_identity(lista, _dep())
+    E.inject_identity(lista, _dep())
+    assert lista["messages"][0]["content"][1:] == parts
+    assert len(parts) == 1
 
 
 def test_inject_identity_disattivata_lascia_i_messaggi():

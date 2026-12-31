@@ -420,14 +420,14 @@ def test_forwarder_nonstream_e2e():
     url, auth, body = seen[0]
     assert url == "https://api.mistral.ai/v1/conversations"
     assert auth == "Bearer K1"
-    # call_with_fallback sostituisce il PRIMO system con quello d'identita'
-    # (comportamento comune a tutti gli stili): il developer resta in coda.
+    # call_with_fallback antepone l'identita' al system del client.
     assert set(body) == {"model", "inputs", "instructions", "stream",
                          "store", "completion_args"}
     assert body["completion_args"]["temperature"] == 0.3
     assert body["model"] == "mistral-medium-latest"
     assert body["inputs"] == [{"role": "user", "content": "ciao"}]
     assert body["instructions"].startswith("You are mistral-medium-latest.")
+    assert body["instructions"].endswith("Breve.\n\nIn italiano.")
     assert body["instructions"].endswith("\n\nIn italiano.")
     assert body["stream"] is False
     assert body["store"] is False
