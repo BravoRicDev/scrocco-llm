@@ -49,6 +49,8 @@ async def healthz() -> dict:
         "port": gw_state.PORT,
         "policy": {
             "file": gw_state.POLICY_PATH.name,
+            # "" = ok; "unreadable"/"invalid" = il servizio gira coi default
+            "load_error": gw_state.policy.load_error,
             "step_up_pct": gw_state.policy.step_up_pct,
             "step_up_per_profile": {k: f"{v}%" for k, v in gw_state.policy.profile_step_up_pct.items()},
             "speed_hotwords": len(gw_state.policy.speed_hotwords),

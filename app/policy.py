@@ -17,6 +17,7 @@ defaults observe first, punish later.
 
 from __future__ import annotations
 
+import os
 import logging
 from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
@@ -1640,6 +1641,9 @@ class Policy:
     # abilitato, le richieste media instradano verso il gruppo dedicato
     # -C / -C-go / -C-fallback invece del filtro dinamico sui nomi.
     # DEFAULT OFF: si attiva SOLO dopo il seed della colonna caps (rollout).
+    # "" = policy caricata o assente; "unreadable"/"invalid" = in uso i default.
+    # Senza annotazione: non e' un campo della policy (fuori da schema e YAML).
+    load_error = ""
     cap_groups_enabled: bool = False
     # se la cap richiesta NON ha alcun gruppo nel profilo:
     #   dynamic -> filtro dinamico legacy sull'intero profilo (migrazione)
@@ -1784,10 +1788,24 @@ class Policy:
                      pol.speed_min_dim_k,
                      pol.capability_routing_enabled, len(pol.model_capabilities))
             return pol
+        except OSError as exc:
+            # File presente ma illeggibile (tipicamente proprietario root dopo
+            # una modifica fatta da root): con i default si spengono gruppi
+            # capacita' e tuning, quindi va segnalato forte e in /healthz.
+            uid = getattr(os, "getuid", lambda: "?")()
+            log.error("[policy] %s PRESENTE MA NON LEGGIBILE (%s, uid processo %s): "
+                      "uso i default, vision/STT e tuning NON attivi. "
+                      "Correggi il proprietario del file e riavvia.",
+                      path.name, type(exc).__name__, uid)
+            pol = cls.default()
+            pol.load_error = "unreadable"
+            return pol
         except Exception as exc:
             log.warning("[policy] %s INVALIDO (%s): uso i default",
                         path.name, exc)
-            return cls.default()
+            pol = cls.default()
+            pol.load_error = "invalid"
+            return pol
 
 
 # ------------------------------------------------------------------ helpers
