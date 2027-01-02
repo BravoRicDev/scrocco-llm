@@ -233,3 +233,20 @@ def test_alias_target_sceglie_la_cap_image_edit():
         "scrocco-llm-t-gemini31-image-image_edit"
     assert c.alias_target("gemini31-image", "image_gen") == \
         "scrocco-llm-t-gemini31-image-image_gen"
+
+
+def test_alias_di_riga_text_vision_resta_richiamabile_per_il_testo():
+    """Regressione: con caps «text,vision» il deployment finiva solo nel gruppo
+    -vision e l'alias rispondeva 400 alle richieste di solo testo."""
+    c = _cfg(['a@x,m,opencode-zen,https://opencode.ai/zen/v1,free,200,,1,'
+              'sk1,"text,vision",chat\n'])
+    assert c.alias_target("chat", None) == "scrocco-llm-t-chat"
+    assert c.alias_target("chat", "vision") == "scrocco-llm-t-chat-vision"
+    assert c.group_caps["scrocco-llm-t-chat"] is None
+
+
+def test_alias_di_riga_senza_text_non_entra_nel_gruppo_di_testo():
+    c = _cfg(['a@x,m,opencode-zen,https://opencode.ai/zen/v1,free,200,,1,'
+              'sk1,"vision",occhi\n'])
+    assert "scrocco-llm-t-occhi" not in c.groups
+    assert "scrocco-llm-t-occhi-vision" in c.groups

@@ -1146,12 +1146,15 @@ class GatewayConfig:
             # Un dep puo' coprire PIU' capacita' (es. image_gen + image_edit):
             # il gruppo-alias va costruito per OGNI cap richiedibile, non solo
             # per quella del gruppo di provenienza. Per il mondo testo (dep
-            # senza caps) si usa None.
-            dep_caps = set(d.get("caps") or ()) - {"text"}
+            # senza caps, o che dichiara anche "text") si usa None.
+            raw_caps = set(d.get("caps") or ())
+            dep_caps = raw_caps - {"text"}
             if group_cap is not None:
                 dep_caps.add(group_cap)
             caps_iter: list[str | None] = (sorted(dep_caps) if dep_caps
                                            else [None])
+            if dep_caps and group_cap is None and "text" in raw_caps:
+                caps_iter.append(None)
             cat = d.get("_category") or ""
             for cap in caps_iter:
                 for a in aliases:
